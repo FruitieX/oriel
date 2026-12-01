@@ -163,3 +163,61 @@ unsafe extern "system" fn on_display_state(
 pub fn displays_off() -> bool {
     DISPLAY_STATE.load(std::sync::atomic::Ordering::Relaxed) == 0
 }
+
+/// Keeps the displays on (and the computer awake) while held, so a stream
+/// without local input does not go black when the idle timeout passes.
+pub struct KeepAwake(windows::Win32::Foundation::HANDLE);
+
+// The handle is only used to clear the request.
+unsafe impl Send for KeepAwake {}
+
+pub fn keep_awake() -> Option<KeepAwake> {
+    use windows::Win32::System::{
+        Power::{
+            PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired,
+            PowerSetRequest,
+        },
+        SystemServices::POWER_REQUEST_CONTEXT_VERSION,
+        Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
+    };
+    let mut reason: Vec<u16> = "Streaming this computer's screen with oriel"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let context = REASON_CONTEXT {
+        Version: POWER_REQUEST_CONTEXT_VERSION,
+        Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+        Reason: REASON_CONTEXT_0 {
+            SimpleReasonString: windows::core::PWSTR(reason.as_mut_ptr()),
+        },
+    };
+    let request = match unsafe { PowerCreateRequest(&context) } {
+        Ok(h) => KeepAwake(h),
+        Err(e) => {
+            tracing::warn!("cannot keep the displays on: {e}");
+            return None;
+        }
+    };
+    for kind in [PowerRequestDisplayRequired, PowerRequestSystemRequired] {
+        if let Err(e) = unsafe { PowerSetRequest(request.0, kind) } {
+            tracing::warn!("cannot keep the displays on: {e}");
+        }
+    }
+    Some(request)
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        use windows::Win32::{
+            Foundation::CloseHandle,
+            System::Power::{
+                PowerClearRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired,
+            },
+        };
+        unsafe {
+            let _ = PowerClearRequest(self.0, PowerRequestDisplayRequired);
+            let _ = PowerClearRequest(self.0, PowerRequestSystemRequired);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}

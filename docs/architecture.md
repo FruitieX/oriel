@@ -60,6 +60,10 @@ effectively infinite GOP; keyframes come at stream start and on request
   desktop.
 - Input uses `SendInput` with set-1 scancodes so the host's layout applies,
   and follows the input desktop (lock screen, UAC) when allowed.
+- A session holds a display-required power request, and its injector
+  starts with a one-pixel mouse move there and back: while Windows has the
+  displays off it draws nothing, not even on a virtual display made for
+  the session.
 
 ## Linux host (GNOME)
 

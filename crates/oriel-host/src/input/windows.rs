@@ -71,11 +71,27 @@ fn repeat_timing() -> (Duration, Duration) {
 impl SendInputInjector {
     pub fn new() -> Self {
         crate::win::follow_input_desktop();
-        Self {
+        let injector = Self {
             keys: HashSet::new(),
             buttons: HashSet::new(),
             repeat: None,
             held_at: None,
+        };
+        injector.wake_displays();
+        injector
+    }
+
+    /// Switch the displays back on and end the screen saver, as moving the
+    /// mouse would. While Windows has them off it draws nothing, not even
+    /// on a virtual display created for the session, which stays black
+    /// until the first input. A pixel there and back: a move of zero is
+    /// not counted as input everywhere.
+    fn wake_displays(&self) {
+        if let Err(e) = self
+            .mouse(MOUSEEVENTF_MOVE, 1, 0, 0)
+            .and_then(|()| self.mouse(MOUSEEVENTF_MOVE, -1, 0, 0))
+        {
+            tracing::debug!("cannot wake the displays: {e:#}");
         }
     }
 

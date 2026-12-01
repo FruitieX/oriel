@@ -102,6 +102,10 @@ pub async fn run(
         })
         .await?;
     }
+    // The displays stay on while streaming: nothing local resets the idle
+    // timer, and the input injector switches them on if they are off.
+    #[cfg(windows)]
+    let _keep_awake = crate::win::keep_awake();
     let shared = Arc::new(Shared::default());
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
     let (ev_tx, mut ev_rx) = tmpsc::unbounded_channel();
