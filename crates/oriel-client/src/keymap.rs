@@ -17,6 +17,20 @@ pub fn physical_usage(key: winit::keyboard::PhysicalKey) -> Option<u16> {
             _ => BACKQUOTE,
         });
     }
+    // macOS turns a PC keyboard's Print Screen, Scroll Lock and Pause into
+    // F13, F14 and F15 (the keys in their place on Apple's extended
+    // keyboards), so a Windows or Linux host would get F13 for Print
+    // Screen. Send them as the PC keys, as Boot Camp does.
+    #[cfg(target_os = "macos")]
+    {
+        use oriel_proto::keys::{PAUSE, PRINT_SCREEN, SCROLL_LOCK};
+        match key {
+            PhysicalKey::Code(KeyCode::F13) => return Some(PRINT_SCREEN),
+            PhysicalKey::Code(KeyCode::F14) => return Some(SCROLL_LOCK),
+            PhysicalKey::Code(KeyCode::F15) => return Some(PAUSE),
+            _ => {}
+        }
+    }
     match key {
         PhysicalKey::Code(code) => hid_usage(code),
         PhysicalKey::Unidentified(_) => None,
