@@ -263,6 +263,10 @@ impl FfDecoder {
     }
 
     unsafe fn try_hardware(&mut self, decoder: *const ff::AVCodec) {
+        #[cfg(target_os = "linux")]
+        if !crate::util::vaapi_libraries() {
+            return;
+        }
         for &ty in hw_device_types() {
             unsafe {
                 let mut i = 0;

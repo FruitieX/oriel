@@ -176,6 +176,9 @@ pub(crate) fn vaapi_device() -> Result<*mut ff::AVBufferRef> {
 
 fn open_vaapi(node: &std::path::Path) -> Result<*mut ff::AVBufferRef> {
     use std::os::unix::ffi::OsStrExt;
+    if !crate::util::vaapi_libraries() {
+        anyhow::bail!("VAAPI is not installed");
+    }
     let path = CString::new(node.as_os_str().as_bytes())?;
     let mut device = ptr::null_mut();
     check(

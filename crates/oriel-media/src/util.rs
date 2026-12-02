@@ -12,6 +12,35 @@ pub(crate) fn err_str(code: c_int) -> String {
     }
 }
 
+/// Whether VAAPI's libraries are there. FFmpeg builds that load them only
+/// when needed (BtbN's, which the Steam Frame package brings) end the
+/// program if they are not.
+#[cfg(target_os = "linux")]
+pub(crate) fn vaapi_libraries() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let mut names = vec!["libva.so.2", "libva-drm.so.2"];
+        // FFmpeg tries the X server's GPU when others fail.
+        if cfg!(target_arch = "aarch64") {
+            names.push("libva-x11.so.2");
+        }
+        names.into_iter().all(|name| {
+            // SAFETY: plain libraries, as FFmpeg would load them. They stay
+            // loaded.
+            match unsafe { libloading::Library::new(name) } {
+                Ok(library) => {
+                    std::mem::forget(library);
+                    true
+                }
+                Err(e) => {
+                    tracing::info!("no VAAPI: {e}");
+                    false
+                }
+            }
+        })
+    })
+}
+
 pub(crate) fn check(code: c_int, what: &str) -> Result<c_int> {
     if code < 0 {
         Err(anyhow!("{what}: {}", err_str(code)))

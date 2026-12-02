@@ -54,7 +54,7 @@ const INTERFACE: GUID = GUID::from_u128(0xe5bcc234_1e0c_418a_a0d4_ef8b7501414d);
 /// The monitors oriel adds, by number; fixed ids let Windows remember where
 /// the user placed them.
 fn monitor_id(number: u32) -> GUID {
-    GUID::from_u128(0x6f72_6965_6c00_4dee_8a3e_9b2c11d0e5a1 + number as u128)
+    GUID::from_u128(0x6f72_6965_6c00_4dee_8a3e_9b2c_11d0_e5a1 + number as u128)
 }
 
 #[repr(C)]

@@ -1,0 +1,39 @@
+name: Steam Frame
+# The ARM64 package for the Steam Frame, on pull requests that touch what it
+# is built from, to try before merging.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/**
+      - "!crates/oriel-hub/**"
+      - "!crates/oriel-android/**"
+      - Cargo.toml
+      - Cargo.lock
+      - flake.nix
+      - flake.lock
+      - packaging/frame/**
+      - scripts/build-frame.sh
+      - .github/workflows/frame.yml
+permissions:
+  contents: read
+concurrency:
+  group: frame-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  frame:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - run: nix develop .#frame --command scripts/build-frame.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oriel-steam-frame
+          path: dist/oriel-*-steam-frame.tar.gz
+          if-no-files-found: error
+          retention-days: 14
