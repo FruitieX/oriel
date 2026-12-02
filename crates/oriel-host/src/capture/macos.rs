@@ -59,6 +59,8 @@ pub struct ScreenCapturer {
     cpu_stride: Option<usize>,
     cursor_checked: Option<Instant>,
     cursor_id: u64,
+    /// Where the pointer was when macOS hid it, and whether it moved since.
+    cursor_hidden: Option<(CGPoint, bool)>,
     layout_checked: Instant,
     /// Stopped before the display goes.
     _stream: oriel_sck::Stream,
@@ -132,6 +134,7 @@ impl ScreenCapturer {
             cpu_stride: None,
             cursor_checked: None,
             cursor_id: 0,
+            cursor_hidden: None,
             layout_checked: Instant::now(),
             _stream: stream,
             virtual_display,
@@ -232,9 +235,22 @@ impl Capturer for ScreenCapturer {
             (at.y - self.bounds.origin.y) * self.scale(),
         );
         let here = x >= 0.0 && y >= 0.0 && x < self.size.0 as f64 && y < self.size.1 as f64;
+        // macOS hides the pointer while typing until the mouse moves, but
+        // moves that are injected do not count: the pointer would stay hidden
+        // for the client. Moved since it was hidden, it shows again; one
+        // hidden and left alone (a video playing) stays hidden.
+        // SAFETY: a plain query.
+        let shown = unsafe { CGCursorIsVisible() } != 0;
+        let visible = if shown {
+            self.cursor_hidden = None;
+            true
+        } else {
+            let (from, moved) = self.cursor_hidden.get_or_insert((at, false));
+            *moved |= (at.x - from.x).abs() >= 1.0 || (at.y - from.y).abs() >= 1.0;
+            *moved
+        };
         CursorPos {
-            // SAFETY: a plain query.
-            visible: here && unsafe { CGCursorIsVisible() } != 0,
+            visible: here && visible,
             // macOS does not tell whether a game has taken the mouse; the
             // client can be set to captured mode.
             captured: false,
