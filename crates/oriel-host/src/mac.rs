@@ -113,8 +113,8 @@ unsafe extern "C" {
     fn IOPMAssertionRelease(id: u32) -> i32;
 }
 
-/// Keeps the displays on while it lives.
-pub struct KeepAwake(Option<u32>);
+/// Keeps the displays on, and the Mac awake, while it lives.
+pub struct KeepAwake(Vec<u32>);
 
 /// Switch the displays on, as a key press would.
 pub fn wake_displays() {
@@ -127,21 +127,32 @@ pub fn wake_displays() {
 }
 
 /// Switch the displays on, and keep them on: macOS draws nothing while they
-/// sleep.
+/// sleep. Also keep the Mac from sleeping when its lid is closed, which
+/// would drop the session: macOS honours that only on power, so on battery
+/// a closed Mac still sleeps (in a bag, say).
 pub fn keep_awake() -> KeepAwake {
     const LEVEL_ON: u32 = 255;
     wake_displays();
     let name = CFString::from_static_str("oriel: remote session");
-    let kind = CFString::from_static_str("PreventUserIdleDisplaySleep");
-    let mut id = 0;
-    // SAFETY: a plain call with valid arguments.
-    let held = unsafe { IOPMAssertionCreateWithName(&kind, LEVEL_ON, &name, &mut id) == 0 };
-    KeepAwake(held.then_some(id))
+    let ids = ["PreventUserIdleDisplaySleep", "PreventSystemSleep"]
+        .into_iter()
+        .filter_map(|kind| {
+            let kind = CFString::from_str(kind);
+            let mut id = 0;
+            // SAFETY: a plain call with valid arguments.
+            let held = unsafe { IOPMAssertionCreateWithName(&kind, LEVEL_ON, &name, &mut id) == 0 };
+            if !held {
+                tracing::warn!(%kind, "macOS did not take a power assertion");
+            }
+            held.then_some(id)
+        })
+        .collect();
+    KeepAwake(ids)
 }
 
 impl Drop for KeepAwake {
     fn drop(&mut self) {
-        if let Some(id) = self.0 {
+        for &id in &self.0 {
             // SAFETY: created in `keep_awake`.
             unsafe { IOPMAssertionRelease(id) };
         }

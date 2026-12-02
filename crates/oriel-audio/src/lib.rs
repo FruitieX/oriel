@@ -220,7 +220,7 @@ enum OutputCapture {
     #[cfg(target_os = "linux")]
     PipeWire(linux::SinkCapture),
     #[cfg(target_os = "macos")]
-    Screen(oriel_sck::Stream),
+    Screen(mac::ScreenAudio),
     #[cfg(windows)]
     Wasapi(WasapiCapture),
 }

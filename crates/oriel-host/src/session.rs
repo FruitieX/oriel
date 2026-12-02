@@ -103,7 +103,8 @@ pub async fn run(
         .await?;
     }
     // The displays stay on while streaming: nothing local resets the idle
-    // timer, and the input injector switches them on if they are off.
+    // timer, and the input injector switches them on if they are off. A Mac
+    // also stays awake with its lid closed (on power).
     #[cfg(windows)]
     let _keep_awake = crate::win::keep_awake();
     #[cfg(target_os = "macos")]

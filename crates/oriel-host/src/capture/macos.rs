@@ -73,7 +73,14 @@ impl ScreenCapturer {
             super::Target::Display(index) => Self::open_display(mac::display(index)?, None),
             super::Target::Virtual(mode) => {
                 let display = virtual_display(mode)?;
-                Self::open_display(display.id(), Some(display))
+                Self::open_display(display.id(), Some(display.clone())).inspect_err(|_| {
+                    // The pipeline retries: keep the display for that, rather
+                    // than adding and removing one every time.
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(5));
+                        drop(display);
+                    });
+                })
             }
         }
     }

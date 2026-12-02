@@ -4,6 +4,11 @@
 use std::{
     ffi::c_void,
     ptr::{self, NonNull},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -19,8 +24,89 @@ use oriel_sck::bindings::{SCStreamConfiguration, SCStreamOutputType};
 
 use crate::{CHANNELS, Converter, SAMPLE_RATE};
 
-/// Capture what the Mac plays, on whichever device.
-pub fn capture_output(tx: Sender<Vec<f32>>) -> Result<oriel_sck::Stream> {
+/// Captures what the Mac plays until dropped, restarting when macOS stops
+/// it: the sound comes with a display's stream, and displays come and go
+/// (closing the lid takes the built-in one away, an extra one may follow).
+pub struct ScreenAudio {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ScreenAudio {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Capture what the Mac plays, on whichever device. Fails only without the
+/// permission; with no display yet, the sound starts once there is one.
+pub fn capture_output(tx: Sender<Vec<f32>>) -> Result<ScreenAudio> {
+    const RETRY: Duration = Duration::from_secs(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    let (first_tx, first_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .name("oriel-audio-screen".into())
+        .spawn(move || {
+            let stopped = Arc::new(AtomicBool::new(false));
+            let mut stream = match open(tx.clone(), stopped.clone()) {
+                Ok(s) => {
+                    let _ = first_tx.send(Ok(()));
+                    Some(s)
+                }
+                Err(e) if !oriel_sck::permitted() => {
+                    let _ = first_tx.send(Err(e));
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!("no sound until there is a display: {e:#}");
+                    let _ = first_tx.send(Ok(()));
+                    None
+                }
+            };
+            let mut failures = 0u32;
+            let mut tried = Instant::now();
+            while !thread_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                if stream.is_some() && !stopped.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if tried.elapsed() < RETRY {
+                    continue;
+                }
+                drop(stream.take());
+                stopped.store(false, Ordering::Relaxed);
+                tried = Instant::now();
+                match open(tx.clone(), stopped.clone()) {
+                    Ok(s) => {
+                        failures = 0;
+                        stream = Some(s);
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        if failures == 1 {
+                            tracing::debug!("cannot restart the sound capture yet: {e:#}");
+                        }
+                    }
+                }
+            }
+        })
+        .context("cannot start the sound thread")?;
+    first_rx
+        .recv()
+        .context("the sound thread ended")?
+        .map(|()| ScreenAudio {
+            stop,
+            thread: Some(thread),
+        })
+}
+
+/// One stream of the sound, on the first display there is. `stopped` is set
+/// when macOS ends it.
+fn open(tx: Sender<Vec<f32>>, stopped: Arc<AtomicBool>) -> Result<oriel_sck::Stream> {
     let display = oriel_sck::display(None)?;
     // SAFETY: plain properties.
     let config = unsafe {
@@ -57,7 +143,10 @@ pub fn capture_output(tx: Sender<Vec<f32>>) -> Result<oriel_sck::Stream> {
                 Err(e) => tracing::debug!("cannot use captured sound: {e:#}"),
             }
         },
-        |e| tracing::warn!("macOS stopped the sound capture: {e}"),
+        move |e| {
+            tracing::warn!("macOS stopped the sound capture: {e}");
+            stopped.store(true, Ordering::Relaxed);
+        },
     )?;
     tracing::info!("capturing system audio with ScreenCaptureKit");
     Ok(stream)

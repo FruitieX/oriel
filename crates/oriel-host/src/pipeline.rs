@@ -450,11 +450,23 @@ impl Pipeline {
                         }
                     }
                     let delay = Duration::from_millis((100 * failures as u64).min(1000));
-                    match self.cmds.recv_timeout(delay) {
+                    // Another target (the extra display the session asks for
+                    // after `Event::NoPicture`, say) is tried at once.
+                    let retarget = match self.cmds.recv_timeout(delay) {
                         Ok(Cmd::Stop) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                             return Ok(None);
                         }
-                        _ => {}
+                        Ok(Cmd::Target(target)) => Some((target, false)),
+                        Ok(Cmd::VirtualMode(mode)) => Some((
+                            capture::Target::Virtual(mode),
+                            matches!(self.config.target, capture::Target::Virtual(_)),
+                        )),
+                        _ => None,
+                    };
+                    if let Some((target, resize)) = retarget {
+                        self.config.target = target;
+                        self.claim_virtual(resize);
+                        failures = 0;
                     }
                 }
             }
