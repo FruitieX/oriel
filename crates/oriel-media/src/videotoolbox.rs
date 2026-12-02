@@ -869,8 +869,9 @@ mod tests {
     /// PyroWave keeps colour at full resolution from pixel buffers too.
     #[test]
     fn pyrowave_pixel_buffers_keep_full_chroma() {
-        if !crate::pyrowave::available() {
-            eprintln!("skipping: no PyroWave");
+        // The library, and a GPU it runs on.
+        if let Err(e) = Decoder::open(Codec::PyroWave, 256, 64, true) {
+            eprintln!("skipping: {e:#}");
             return;
         }
         let (w, h) = (256u32, 64u32);

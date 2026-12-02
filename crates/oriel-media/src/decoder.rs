@@ -842,8 +842,9 @@ pub(crate) mod tests {
 
     #[test]
     fn pyrowave_full_chroma_keeps_colour_detail() {
-        if !crate::pyrowave::available() {
-            eprintln!("skipping: no PyroWave");
+        // The library, and a GPU it runs on.
+        if let Err(e) = Decoder::open(Codec::PyroWave, 256, 64, true) {
+            eprintln!("skipping: {e:#}");
             return;
         }
         let (format, sharp) = stripes_spread(Codec::PyroWave, None, true).unwrap();
