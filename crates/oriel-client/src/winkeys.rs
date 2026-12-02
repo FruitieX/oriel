@@ -2,6 +2,11 @@
 //! desktop has the keyboard, so Win, Alt+Tab, Ctrl+Esc and friends reach the
 //! host instead of the local shell. (Ctrl+Alt+Del cannot be intercepted;
 //! the menu sends it.)
+//!
+//! Windows calls the hook on the thread that installed it, from its message
+//! loop, and silently removes a hook that does not answer within about a
+//! second, for good. So the hook has a thread of its own that does nothing
+//! else: on the UI thread, any stall (opening a window or a decoder) lost it.
 
 use std::{
     collections::HashMap,
@@ -14,12 +19,13 @@ use std::{
 use parking_lot::Mutex;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    System::LibraryLoader::GetModuleHandleW,
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         Input::KeyboardAndMouse::VK_PAUSE,
         WindowsAndMessaging::{
-            CallNextHookEx, GetForegroundWindow, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
-            LLKHF_UP, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+            CallNextHookEx, GetForegroundWindow, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT,
+            LLKHF_EXTENDED, LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+            SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_QUIT,
         },
     },
 };
@@ -69,18 +75,54 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
 }
 
 /// Installed while the viewer window exists.
-pub struct KeyboardHook(HHOOK);
+pub struct KeyboardHook {
+    /// The hook's thread, which ends on `WM_QUIT`.
+    thread: Option<std::thread::JoinHandle<()>>,
+    thread_id: u32,
+}
 
 impl KeyboardHook {
     /// `wake` is called (from the hook) when keys are queued.
     pub fn install(window: HWND, wake: impl Fn() + Send + 'static) -> Option<Self> {
         WINDOW.store(window.0 as isize, Ordering::Relaxed);
         *WAKE.get_or_init(Default::default).lock() = Some(Box::new(wake));
-        let module = unsafe { GetModuleHandleW(None) }.ok()?;
-        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), Some(module.into()), 0) } {
-            Ok(h) => Some(Self(h)),
-            Err(e) => {
-                tracing::warn!("cannot install the keyboard hook: {e}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("oriel-keyboard-hook".into())
+            .spawn(move || {
+                let mut msg = MSG::default();
+                // SAFETY: plain calls; `hook` stays valid for the program's
+                // life, and the hook is removed on this thread before it ends.
+                unsafe {
+                    // Give the thread its message queue before anyone posts
+                    // `WM_QUIT` to it.
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                    let installed = GetModuleHandleW(None).and_then(|module| {
+                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), Some(module.into()), 0)
+                    });
+                    let handle = match installed {
+                        Ok(h) => h,
+                        Err(e) => {
+                            tracing::warn!("cannot install the keyboard hook: {e}");
+                            let _ = tx.send(None);
+                            return;
+                        }
+                    };
+                    let _ = tx.send(Some(GetCurrentThreadId()));
+                    // Windows calls the hook from in here. 0 is WM_QUIT, -1
+                    // an error.
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+                    let _ = UnhookWindowsHookEx(handle);
+                }
+            })
+            .ok()?;
+        match rx.recv() {
+            Ok(Some(thread_id)) => Some(Self {
+                thread: Some(thread),
+                thread_id,
+            }),
+            _ => {
+                let _ = thread.join();
                 None
             }
         }
@@ -103,8 +145,10 @@ impl Drop for KeyboardHook {
     fn drop(&mut self) {
         ACTIVE.store(false, Ordering::Relaxed);
         *WAKE.get_or_init(Default::default).lock() = None;
-        unsafe {
-            let _ = UnhookWindowsHookEx(self.0);
+        // SAFETY: a plain call; the thread's queue exists (see `install`).
+        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
