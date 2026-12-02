@@ -104,7 +104,9 @@ impl VirtualDisplay {
                 _display: display,
                 id,
             };
-            // It joins the desktop a moment later.
+            // It joins the desktop a moment later, if the displays are not
+            // asleep (the lid is closed).
+            mac::wake_displays();
             let deadline = Instant::now() + Duration::from_secs(5);
             while !mac::displays().contains(&id) {
                 if Instant::now() > deadline {

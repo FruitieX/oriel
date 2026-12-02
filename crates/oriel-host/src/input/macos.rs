@@ -114,8 +114,12 @@ fn keep_on(displays: &[CGRect], from: CGPoint, to: CGPoint) -> CGPoint {
         return to;
     };
     CGPoint {
-        x: to.x.clamp(d.origin.x, d.origin.x + d.size.width - 1.0),
-        y: to.y.clamp(d.origin.y, d.origin.y + d.size.height - 1.0),
+        x: to
+            .x
+            .clamp(d.origin.x, d.origin.x + (d.size.width - 1.0).max(0.0)),
+        y: to
+            .y
+            .clamp(d.origin.y, d.origin.y + (d.size.height - 1.0).max(0.0)),
     }
 }
 

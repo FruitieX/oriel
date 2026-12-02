@@ -403,9 +403,9 @@ pub async fn run(
                     // Nothing to see (monitors off or on another input):
                     // stream a virtual display instead, once per session.
                     Some(Event::NoPicture) => {
-                        // Windows only for now: GNOME's first frame can
-                        // take a moment to arrive.
-                        if cfg!(windows)
+                        // Not on GNOME for now: its first frame can take a
+                        // moment to arrive.
+                        if cfg!(any(windows, target_os = "macos"))
                             && virtual_mode.is_none()
                             && !auto_virtual
                             && crate::capture::virtual_display_available(options.source)
