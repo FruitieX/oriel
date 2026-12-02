@@ -1,0 +1,437 @@
+//! macOS capture with ScreenCaptureKit. Frames arrive as IOSurface-backed
+//! buffers (only when the screen changed) and go to the encoder as they are.
+
+use std::{
+    ffi::c_void,
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::NSCursor;
+use objc2_core_foundation::{
+    CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+};
+use objc2_core_graphics::{
+    CGColorSpace, CGContext, CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayMode,
+    CGDisplaySetDisplayMode, CGError, CGEvent, CGImage, CGRestorePermanentDisplayConfiguration,
+    kCGColorSpaceSRGB,
+};
+use objc2_core_media::{CMSampleBuffer, CMTime};
+use objc2_core_video::kCVPixelFormatType_32BGRA;
+use oriel_media::{HwDevice, PixelBuffer};
+use oriel_proto::{CursorShape, VirtualMode};
+use oriel_sck::bindings::{
+    SCCaptureResolutionType, SCFrameStatus, SCStreamConfiguration, SCStreamFrameInfoStatus,
+    SCStreamOutputType,
+};
+use parking_lot::{Condvar, Mutex};
+
+use super::{Capturer, Geometry, virtual_display::VirtualDisplay};
+use crate::{
+    cursor::{self, CursorPos},
+    mac,
+};
+
+/// How often to look for another cursor image or display layout.
+const CURSOR_EVERY: Duration = Duration::from_millis(40);
+const LAYOUT_EVERY: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct Latest {
+    frame: Option<PixelBuffer>,
+    error: Option<String>,
+}
+
+type Shared = Arc<(Mutex<Latest>, Condvar)>;
+
+pub struct ScreenCapturer {
+    display: CGDirectDisplayID,
+    /// In points.
+    bounds: CGRect,
+    /// In pixels.
+    size: (u32, u32),
+    shared: Shared,
+    current: Option<PixelBuffer>,
+    /// `current`'s pixels, once asked for.
+    cpu: Vec<u8>,
+    cpu_stride: Option<usize>,
+    cursor_checked: Option<Instant>,
+    cursor_id: u64,
+    layout_checked: Instant,
+    /// Stopped before the display goes.
+    _stream: oriel_sck::Stream,
+    virtual_display: Option<Arc<VirtualDisplay>>,
+}
+
+impl ScreenCapturer {
+    pub fn open(target: super::Target) -> Result<Self> {
+        match target {
+            super::Target::Display(index) => Self::open_display(mac::display(index)?, None),
+            super::Target::Virtual(mode) => {
+                let display = virtual_display(mode)?;
+                Self::open_display(display.id(), Some(display))
+            }
+        }
+    }
+
+    fn open_display(
+        id: CGDirectDisplayID,
+        virtual_display: Option<Arc<VirtualDisplay>>,
+    ) -> Result<Self> {
+        let (bounds, size) = mac::layout(id)?;
+        let shared: Shared = Default::default();
+        let source = oriel_sck::display(Some(id))?;
+        // SAFETY: plain properties.
+        let config = unsafe {
+            let config = SCStreamConfiguration::new();
+            config.setWidth(size.0 as usize);
+            config.setHeight(size.1 as usize);
+            config.setCaptureResolution(SCCaptureResolutionType::Best);
+            // As often as the display refreshes; the pipeline paces itself.
+            config.setMinimumFrameInterval(CMTime::new(0, 1));
+            config.setPixelFormat(kCVPixelFormatType_32BGRA);
+            config.setColorSpaceName(kCGColorSpaceSRGB);
+            // The client draws the cursor.
+            config.setShowsCursor(false);
+            // Two frames are held here, the rest are for macOS to draw into.
+            config.setQueueDepth(6);
+            config
+        };
+        let (on_frame, on_stop) = (shared.clone(), shared.clone());
+        let stream = oriel_sck::Stream::start(
+            &source,
+            &config,
+            SCStreamOutputType::Screen,
+            move |sample| {
+                // SAFETY: a valid sample buffer from ScreenCaptureKit.
+                if let Some(frame) = unsafe { complete_frame(sample) } {
+                    on_frame.0.lock().frame = Some(frame);
+                    on_frame.1.notify_all();
+                }
+            },
+            move |error| {
+                on_stop.0.lock().error = Some(error);
+                on_stop.1.notify_all();
+            },
+        )?;
+        tracing::info!(
+            id,
+            width = size.0,
+            height = size.1,
+            "capturing with ScreenCaptureKit"
+        );
+        Ok(Self {
+            display: id,
+            bounds,
+            size,
+            shared,
+            current: None,
+            cpu: Vec::new(),
+            cpu_stride: None,
+            cursor_checked: None,
+            cursor_id: 0,
+            layout_checked: Instant::now(),
+            _stream: stream,
+            virtual_display,
+        })
+    }
+
+    /// Pixels per point.
+    fn scale(&self) -> f64 {
+        self.size.0 as f64 / self.bounds.size.width.max(1.0)
+    }
+}
+
+/// The picture in a sample, if it is a new one.
+unsafe fn complete_frame(sample: &CMSampleBuffer) -> Option<PixelBuffer> {
+    unsafe {
+        let attachments = sample.sample_attachments_array(false)?;
+        let attachments = CFRetained::cast_unchecked::<CFArray<CFDictionary>>(attachments);
+        let info = attachments.get(0)?;
+        let info = CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(info);
+        // NSString and CFString are the same.
+        let key = &*std::ptr::from_ref(SCStreamFrameInfoStatus).cast::<CFString>();
+        let status = info.get(key)?;
+        let status = status.downcast_ref::<CFNumber>()?.as_isize()?;
+        if status != SCFrameStatus::Complete.0 {
+            return None;
+        }
+        Some(PixelBuffer::new(sample.image_buffer()?))
+    }
+}
+
+impl Capturer for ScreenCapturer {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn geometry(&self) -> Geometry {
+        Geometry {
+            left: self.bounds.origin.x as i32,
+            top: self.bounds.origin.y as i32,
+            width: self.size.0,
+            height: self.size.1,
+        }
+    }
+
+    fn keep_alive(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.virtual_display.clone().map(|d| d as _)
+    }
+
+    fn hw_device(&self) -> HwDevice {
+        HwDevice::CoreVideo
+    }
+
+    fn next_frame(&mut self, timeout: Duration) -> Result<bool> {
+        if self.layout_checked.elapsed() >= LAYOUT_EVERY {
+            self.layout_checked = Instant::now();
+            // The stream would go on at the old size, scaled.
+            if mac::layout(self.display)? != (self.bounds, self.size) {
+                bail!("the display's mode or place changed");
+            }
+        }
+        let (latest, arrived) = &*self.shared;
+        let mut latest = latest.lock();
+        if latest.frame.is_none() && latest.error.is_none() {
+            arrived.wait_for(&mut latest, timeout);
+        }
+        if let Some(e) = &latest.error {
+            bail!("macOS stopped the capture: {e}");
+        }
+        let Some(frame) = latest.frame.take() else {
+            return Ok(false);
+        };
+        if frame.size() != self.size {
+            bail!("captured frames changed size");
+        }
+        self.current = Some(frame);
+        self.cpu_stride = None;
+        Ok(true)
+    }
+
+    fn pixel_buffer(&mut self) -> Result<&PixelBuffer> {
+        self.current.as_ref().context("no frame yet")
+    }
+
+    fn cpu_frame(&mut self) -> Result<(&[u8], usize)> {
+        let frame = self.current.as_ref().context("no frame yet")?;
+        let stride = match self.cpu_stride {
+            Some(stride) => stride,
+            None => *self.cpu_stride.insert(frame.read(&mut self.cpu)?),
+        };
+        Ok((&self.cpu, stride))
+    }
+
+    fn cursor(&mut self) -> CursorPos {
+        let event = CGEvent::new(None);
+        let at = CGEvent::location(event.as_deref());
+        let (x, y) = (
+            (at.x - self.bounds.origin.x) * self.scale(),
+            (at.y - self.bounds.origin.y) * self.scale(),
+        );
+        let here = x >= 0.0 && y >= 0.0 && x < self.size.0 as f64 && y < self.size.1 as f64;
+        CursorPos {
+            // SAFETY: a plain query.
+            visible: here && unsafe { CGCursorIsVisible() } != 0,
+            // macOS does not tell whether a game has taken the mouse; the
+            // client can be set to captured mode.
+            captured: false,
+            x: x as i32,
+            y: y as i32,
+        }
+    }
+
+    fn cursor_shape(&mut self) -> Option<CursorShape> {
+        if self
+            .cursor_checked
+            .is_some_and(|at| at.elapsed() < CURSOR_EVERY)
+        {
+            return None;
+        }
+        self.cursor_checked = Some(Instant::now());
+        let scale = self.scale();
+        // Newer versions of macOS may not tell; an arrow is better than none.
+        let shape = autoreleasepool(|_| system_cursor(scale))
+            .or_else(|| (self.cursor_id == 0).then(cursor::arrow))?;
+        if shape.id == self.cursor_id {
+            return None;
+        }
+        self.cursor_id = shape.id;
+        Some(shape)
+    }
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGCursorIsVisible() -> std::ffi::c_int;
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: Option<&CGColorSpace>,
+        bitmap_info: u32,
+    ) -> *mut CGContext;
+}
+
+/// The cursor now shown, at `scale` pixels per point.
+fn system_cursor(scale: f64) -> Option<CursorShape> {
+    const PREMULTIPLIED_LAST: u32 = 1;
+    const BYTE_ORDER_32_BIG: u32 = 4 << 12;
+    #[allow(deprecated)] // there is no other way to get it
+    let cursor = NSCursor::currentSystemCursor()?;
+    let (image, hotspot) = (cursor.image(), cursor.hotSpot());
+    let points = image.size();
+    let (w, h) = (
+        (points.width * scale).round() as usize,
+        (points.height * scale).round() as usize,
+    );
+    if !(1..=512).contains(&w) || !(1..=512).contains(&h) {
+        return None;
+    }
+    let mut rect = CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize {
+            width: w as f64,
+            height: h as f64,
+        },
+    };
+    let mut rgba = vec![0u8; w * h * 4];
+    // SAFETY: the context draws into `rgba`, which outlives it and has the
+    // size given.
+    unsafe {
+        // The representation best for this size.
+        let image = image.CGImageForProposedRect_context_hints(&mut rect, None, None)?;
+        let image: &CGImage = &image;
+        rect.origin = CGPoint { x: 0.0, y: 0.0 };
+        rect.size = CGSize {
+            width: w as f64,
+            height: h as f64,
+        };
+        let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB))?;
+        let context = CGBitmapContextCreate(
+            rgba.as_mut_ptr().cast(),
+            w,
+            h,
+            8,
+            w * 4,
+            Some(&space),
+            PREMULTIPLIED_LAST | BYTE_ORDER_32_BIG,
+        );
+        let context = CFRetained::from_raw(std::ptr::NonNull::new(context)?);
+        CGContext::draw_image(Some(&context), rect, Some(image));
+    }
+    unpremultiply(&mut rgba);
+    Some(cursor::make_shape(
+        w as u32,
+        h as u32,
+        ((hotspot.x * scale).round() as u32).min(w as u32 - 1),
+        ((hotspot.y * scale).round() as u32).min(h as u32 - 1),
+        rgba,
+    ))
+}
+
+fn unpremultiply(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        if a != 0 && a != 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+}
+
+/// The virtual display in this mode, created on first use.
+fn virtual_display(mode: VirtualMode) -> Result<Arc<VirtualDisplay>> {
+    static CURRENT: Mutex<Option<(VirtualMode, Weak<VirtualDisplay>)>> = Mutex::new(None);
+    let mut current = CURRENT.lock();
+    if let Some((m, display)) = current.as_ref()
+        && *m == mode
+        && let Some(display) = display.upgrade()
+    {
+        return Ok(display);
+    }
+    let display = Arc::new(VirtualDisplay::new(mode)?);
+    *current = Some((mode, Arc::downgrade(&display)));
+    Ok(display)
+}
+
+/// A display's mode, set for a session.
+struct Mode {
+    display: CGDirectDisplayID,
+    mode: CFRetained<CGDisplayMode>,
+    keep: std::sync::atomic::AtomicBool,
+}
+
+// SAFETY: display modes are immutable, and reference counted atomically.
+unsafe impl Send for Mode {}
+
+/// Switch to the mode closest to `size` pixels, until dropped (or the
+/// process ends).
+pub fn set_mode(index: Option<u32>, size: (u32, u32)) -> Result<super::ModeGuard> {
+    let display = mac::display(index)?;
+    let current = CGDisplayCopyDisplayMode(display).context("the display has no mode")?;
+    let modes = mac::modes(display);
+    let sizes: Vec<_> = modes.iter().map(|m| mac::pixels(m)).collect();
+    let size = super::closest_mode(&sizes, size).context("the display has no other modes")?;
+    let density =
+        |m: &CGDisplayMode| mac::pixels(m).0 as f64 / CGDisplayMode::width(Some(m)).max(1) as f64;
+    // Of the modes with this many pixels, the one that draws things at the
+    // size they have now, and then the fastest.
+    let mode = modes
+        .into_iter()
+        .filter(|m| mac::pixels(m) == size)
+        .min_by(|a, b| {
+            let off = |m: &CGDisplayMode| (density(m) - density(&current)).abs();
+            let hz = |m: &CGDisplayMode| CGDisplayMode::refresh_rate(Some(m));
+            off(a).total_cmp(&off(b)).then(hz(b).total_cmp(&hz(a)))
+        })
+        .context("no such mode")?;
+    let guard = Mode {
+        display,
+        mode,
+        keep: false.into(),
+    };
+    guard.set()?;
+    Ok(Box::new(guard))
+}
+
+impl Mode {
+    fn set(&self) -> Result<()> {
+        // SAFETY: a mode of this display.
+        let result = unsafe { CGDisplaySetDisplayMode(self.display, Some(&self.mode), None) };
+        if result != CGError::Success {
+            bail!("macOS refused the display mode ({})", result.0);
+        }
+        Ok(())
+    }
+}
+
+impl super::DisplayMode for Mode {
+    fn size(&self) -> (u32, u32) {
+        mac::pixels(&self.mode)
+    }
+
+    fn reapply(&self) -> bool {
+        let current = CGDisplayCopyDisplayMode(self.display).map(|m| mac::pixels(&m));
+        current.is_some_and(|size| size != self.size()) && self.set().is_ok()
+    }
+
+    fn keep(&self) {
+        self.keep.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for Mode {
+    fn drop(&mut self) {
+        if !self.keep.load(std::sync::atomic::Ordering::Relaxed) {
+            // The mode was only set for this process, so the user's own is
+            // what macOS has stored.
+            CGRestorePermanentDisplayConfiguration();
+        }
+    }
+}

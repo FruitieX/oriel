@@ -117,6 +117,10 @@ struct Api {
     ) -> c_int,
     #[cfg(not(target_os = "macos"))]
     sync_object_cpu_wait: unsafe extern "C" fn(Handle, u64, u64) -> c_int,
+    /// Metal port: encode from IOSurfaces (one NV12 one, or a plane each).
+    #[cfg(target_os = "macos")]
+    encoder_encode_gpu:
+        unsafe extern "C" fn(Handle, *const [*mut c_void; 3], *const RateControl) -> c_int,
     /// Metal port: decode into three `id<MTLTexture>` planes, recorded into
     /// an `id<MTLCommandBuffer>` the caller commits.
     #[cfg(target_os = "macos")]
@@ -209,6 +213,8 @@ fn load() -> Result<Api, String> {
             decoder_decode_gpu_buffer: sym!("pyrowave_decoder_decode_gpu_buffer"),
             #[cfg(not(target_os = "macos"))]
             sync_object_cpu_wait: sym!("pyrowave_sync_object_cpu_wait"),
+            #[cfg(target_os = "macos")]
+            encoder_encode_gpu: sym!("pyrowave_encoder_encode_gpu"),
             #[cfg(target_os = "macos")]
             decoder_decode_gpu_buffer: sym!("pyrowave_decoder_decode_gpu_buffer"),
             _lib: lib,
@@ -378,6 +384,9 @@ pub struct PyroEncoder {
     /// Zero-copy input from DMA-BUFs.
     #[cfg(target_os = "linux")]
     gpu: Option<dmabuf::GpuInput>,
+    /// Zero-copy input from pixel buffers.
+    #[cfg(target_os = "macos")]
+    gpu: Option<crate::videotoolbox::Nv12Converter>,
     _device: Device,
     sws: *mut ff::SwsContext,
     frame: *mut ff::AVFrame,
@@ -409,7 +418,6 @@ impl PyroEncoder {
         )?;
         let mut enc = Self {
             encoder,
-            #[cfg(any(windows, target_os = "linux"))]
             gpu: None,
             _device: device,
             sws: ptr::null_mut(),
@@ -445,10 +453,7 @@ impl PyroEncoder {
 
     /// Whether frames are passed in GPU memory.
     pub fn is_zero_copy(&self) -> bool {
-        #[cfg(any(windows, target_os = "linux"))]
-        return self.gpu.is_some();
-        #[cfg(not(any(windows, target_os = "linux")))]
-        false
+        self.gpu.is_some()
     }
 
     pub fn set_bitrate(&mut self, kbps: u32) {
@@ -528,7 +533,6 @@ impl PyroEncoder {
 
 impl Drop for PyroEncoder {
     fn drop(&mut self) {
-        #[cfg(any(windows, target_os = "linux"))]
         drop(self.gpu.take());
         unsafe {
             if let Ok(api) = api() {
@@ -1380,6 +1384,37 @@ impl PyroEncoder {
             maximum_bitstream_size: self.max_bytes,
         };
         gpu.encode(self.encoder, &rate)?;
+        self.finish(started)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl PyroEncoder {
+    /// Zero-copy encoder for captured pixel buffers.
+    pub fn new_pixel_buffers(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
+        let converter = crate::videotoolbox::Nv12Converter::new(width, height)?;
+        let mut enc = Self::new(width, height, fps, bitrate_kbps)?;
+        enc.gpu = Some(converter);
+        Ok(enc)
+    }
+
+    pub fn encode_pixel_buffer(&mut self, buf: &crate::PixelBuffer) -> Result<EncodedFrame> {
+        let started = Instant::now();
+        // Kept until `finish` has waited for the GPU.
+        let nv12 = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| anyhow!("not an encoder for pixel buffers"))?
+            .convert(buf)?;
+        let planes = [nv12.surface()?, ptr::null_mut(), ptr::null_mut()];
+        let rate = RateControl {
+            maximum_bitstream_size: self.max_bytes,
+        };
+        // SAFETY: a live encoder, and an IOSurface that outlives the encode.
+        pw(
+            unsafe { (api()?.encoder_encode_gpu)(self.encoder, &planes, &rate) },
+            "PyroWave GPU encode",
+        )?;
         self.finish(started)
     }
 }

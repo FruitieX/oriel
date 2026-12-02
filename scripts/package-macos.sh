@@ -53,6 +53,8 @@ cat > "$contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>oriel sends your microphone to the remote computer when you turn that on.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>oriel sends what this Mac plays to the computers you share it with.</string>
 </dict>
 </plist>
 PLIST

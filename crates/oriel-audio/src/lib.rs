@@ -19,6 +19,8 @@ use parking_lot::Mutex;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod mac;
 #[cfg(windows)]
 mod wasapi;
 
@@ -217,6 +219,8 @@ enum OutputCapture {
     Cpal(cpal::Stream),
     #[cfg(target_os = "linux")]
     PipeWire(linux::SinkCapture),
+    #[cfg(target_os = "macos")]
+    Screen(oriel_sck::Stream),
     #[cfg(windows)]
     Wasapi(WasapiCapture),
 }
@@ -387,6 +391,11 @@ fn open_system_output(
     )?));
     #[cfg(windows)]
     return Ok(OutputCapture::Wasapi(open_wasapi(tx, device)?));
+    // One device's sound needs a permission of its own; all of it does not.
+    #[cfg(target_os = "macos")]
+    if device.is_none() {
+        return Ok(OutputCapture::Screen(mac::capture_output(tx)?));
+    }
     #[cfg(not(any(target_os = "linux", windows)))]
     Ok(OutputCapture::Cpal(open_loopback(tx, device.as_deref())?))
 }
@@ -395,17 +404,23 @@ fn open_system_output(
 pub struct HostMute {
     #[cfg(windows)]
     _mute: wasapi::Mute,
+    #[cfg(target_os = "macos")]
+    _mute: mac::Mute,
 }
 
 /// Mute the host's default output (its own speakers) until the returned
-/// value is dropped; the previous state is restored. Windows only.
+/// value is dropped; the previous state is restored. Windows and macOS only.
 pub fn mute_host_output() -> Result<HostMute> {
     #[cfg(windows)]
     return Ok(HostMute {
         _mute: wasapi::Mute::default_output()?,
     });
-    #[cfg(not(windows))]
-    bail!("muting the host's speakers works on Windows hosts only")
+    #[cfg(target_os = "macos")]
+    return Ok(HostMute {
+        _mute: mac::Mute::default_output()?,
+    });
+    #[cfg(not(any(windows, target_os = "macos")))]
+    bail!("muting the host's speakers works on Windows and Mac hosts only")
 }
 
 /// An audio output device.
