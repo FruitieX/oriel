@@ -315,12 +315,12 @@
           };
 
           # Prebuilt LGPL FFmpeg for the Windows host (NVENC, AMF and QSV/VPL
-          # encoders, D3D11VA). BtbN prunes dated autobuilds after about two
-          # weeks; when this URL dies, CI fails to fetch it: move to a current
-          # autobuild of the same FFmpeg release.
+          # encoders, D3D11VA). BtbN prunes daily autobuilds after about two
+          # weeks but keeps the last one of each month for two years: use one
+          # of those, of the same FFmpeg release.
           ffmpeg-win64 = pkgs.fetchzip {
-            url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-06-12-50/ffmpeg-n8.1.3-34-ga35157abb9-win64-lgpl-shared-8.1.zip";
-            hash = "sha256-cLd4cZdWcaqw2LdmlO3vfnRdv/fLPBsCRxAbLyB4Ia0=";
+            url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n8.1.3-27-g8dca1586f4-win64-lgpl-shared-8.1.zip";
+            hash = "sha256-lIgbmVwjmvEoKbJzakNfE3ocQSNqObBVmLb040KZrIM=";
           };
 
           androidShell =
