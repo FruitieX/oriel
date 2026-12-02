@@ -141,7 +141,8 @@ impl VideoDecoder {
             && let Some(interop) = interop.lock().clone()
             && interop.dmabuf
         {
-            let d = Decoder::open_with(header.codec, header.width, header.height, true, true)?;
+            let d =
+                Decoder::open_with(header.codec, header.width, header.height, true, true, false)?;
             let desc = format!("{} (zero-copy)", d.description());
             let imports = DmabufImports {
                 interop,
@@ -156,7 +157,14 @@ impl VideoDecoder {
             ));
         }
         let _ = (interop, zero_copy);
-        let d = Decoder::open(header.codec, header.width, header.height, hardware)?;
+        let d = Decoder::open_with(
+            header.codec,
+            header.width,
+            header.height,
+            hardware,
+            false,
+            header.full_chroma,
+        )?;
         let desc = d.description().to_string();
         Ok((Self::Cpu(d), desc))
     }
@@ -168,10 +176,12 @@ impl VideoDecoder {
             header.height,
             interop.device_uuid,
             interop.driver_uuid,
+            header.full_chroma,
         )?;
         let mut sets = Vec::new();
         for _ in 0..GPU_SETS {
-            let (set, planes) = interop.create_planes(header.width, header.height)?;
+            let (set, planes) =
+                interop.create_planes(header.width, header.height, header.full_chroma)?;
             decoder.import_planes(planes)?;
             sets.push(Arc::new(set));
         }

@@ -788,6 +788,7 @@ impl Encoder {
     /// Open the best available encoder for `config.codec`.
     pub fn open(config: &EncoderConfig) -> Result<Self> {
         if config.codec == Codec::PyroWave {
+            let full_chroma = config.full_chroma;
             #[cfg(windows)]
             if let HwDevice::D3D11(device) = config.device {
                 match crate::pyrowave::PyroEncoder::new_d3d11(
@@ -796,6 +797,7 @@ impl Encoder {
                     config.height,
                     config.fps,
                     config.bitrate_kbps,
+                    full_chroma,
                 ) {
                     Ok(enc) => {
                         tracing::info!(
@@ -803,6 +805,7 @@ impl Encoder {
                             height = config.height,
                             kbps = config.bitrate_kbps,
                             zero_copy = true,
+                            full_chroma,
                             "opened PyroWave encoder"
                         );
                         return Ok(Self(EncoderInner::Pyro(enc)));
@@ -819,6 +822,7 @@ impl Encoder {
                     config.height,
                     config.fps,
                     config.bitrate_kbps,
+                    full_chroma,
                 ) {
                     Ok(enc) => {
                         tracing::info!(
@@ -826,6 +830,7 @@ impl Encoder {
                             height = config.height,
                             kbps = config.bitrate_kbps,
                             zero_copy = true,
+                            full_chroma,
                             "opened PyroWave encoder"
                         );
                         return Ok(Self(EncoderInner::Pyro(enc)));
@@ -842,12 +847,14 @@ impl Encoder {
                     config.height,
                     config.fps,
                     config.bitrate_kbps,
+                    full_chroma,
                 )?;
                 tracing::info!(
                     width = config.width,
                     height = config.height,
                     kbps = config.bitrate_kbps,
                     zero_copy = true,
+                    full_chroma,
                     "opened PyroWave encoder"
                 );
                 return Ok(Self(EncoderInner::Pyro(enc)));
@@ -857,11 +864,13 @@ impl Encoder {
                 config.height,
                 config.fps,
                 config.bitrate_kbps,
+                full_chroma,
             )?;
             tracing::info!(
                 width = config.width,
                 height = config.height,
                 kbps = config.bitrate_kbps,
+                full_chroma,
                 "opened PyroWave encoder"
             );
             return Ok(Self(EncoderInner::Pyro(enc)));
@@ -906,7 +915,7 @@ impl Encoder {
     pub fn full_chroma(&self) -> bool {
         match &self.0 {
             EncoderInner::Ff(e) => e.full_chroma,
-            EncoderInner::Pyro(_) => false,
+            EncoderInner::Pyro(e) => e.full_chroma(),
             #[cfg(target_os = "macos")]
             EncoderInner::Vt(_) => false,
         }

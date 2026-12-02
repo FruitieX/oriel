@@ -502,20 +502,23 @@ enum DecoderInner {
 
 impl Decoder {
     pub fn open(codec: Codec, width: u32, height: u32, hardware: bool) -> Result<Self> {
-        Self::open_with(codec, width, height, hardware, false)
+        Self::open_with(codec, width, height, hardware, false, false)
     }
 
     /// Like [`Decoder::open`]; with `export_dmabuf`, hardware frames are
     /// returned as [`Frame::Dmabuf`] where possible (Linux VAAPI).
+    /// `full_chroma` says whether the stream is 4:4:4, which PyroWave's
+    /// decoder must know up front (FFmpeg's find out from the stream).
     pub fn open_with(
         codec: Codec,
         width: u32,
         height: u32,
         hardware: bool,
         export_dmabuf: bool,
+        full_chroma: bool,
     ) -> Result<Self> {
         if codec == Codec::PyroWave {
-            let dec = crate::pyrowave::PyroDecoder::new(width, height)?;
+            let dec = crate::pyrowave::PyroDecoder::new(width, height, full_chroma)?;
             return Ok(Self {
                 inner: DecoderInner::Pyro(dec),
                 description: if cfg!(target_os = "macos") {
@@ -601,7 +604,7 @@ impl Drop for FfDecoder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{EncoderConfig, EncoderInput, HwDevice, encoder::Encoder};
 
@@ -641,7 +644,7 @@ mod tests {
                 return;
             }
         };
-        let mut dec = Decoder::open_with(Codec::Hevc, w, h, true, true).unwrap();
+        let mut dec = Decoder::open_with(Codec::Hevc, w, h, true, true, false).unwrap();
         let bgra = vec![128u8; (w * h * 4) as usize];
         let mut held = Vec::new();
         for n in 0..8 {
@@ -726,11 +729,84 @@ mod tests {
         }
         assert_eq!(decoded, 5, "decoder must not buffer frames");
     }
+
+    /// One-pixel red and blue stripes, which survive 4:4:4 (in 4:2:0 they
+    /// average to purple).
+    pub(crate) fn stripes(w: usize, h: usize) -> Vec<u8> {
+        let mut bgra = vec![0u8; w * h * 4];
+        for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = if i % 2 == 0 {
+                [0, 0, 255, 255]
+            } else {
+                [255, 0, 0, 255]
+            };
+        }
+        bgra
+    }
+
+    /// Mean difference between neighbouring Cr samples of a row: large when
+    /// the stripes kept their colours.
+    pub(crate) fn cr_spread(frame: &DecodedFrame) -> f64 {
+        let (cr, stride) = frame.plane(2);
+        let (cw, _) = frame.plane_size(2);
+        let row = &cr[stride * 8..][..cw as usize];
+        row.windows(2)
+            .map(|p| (p[0] as f64 - p[1] as f64).abs())
+            .sum::<f64>()
+            / (cw - 1) as f64
+    }
+
+    /// Encode the stripes with `codec` (and `encoder`), decode them, and
+    /// return the format and Cr spread; `None` without that encoder.
+    pub(super) fn stripes_spread(
+        codec: Codec,
+        encoder: Option<&str>,
+        full_chroma: bool,
+    ) -> Option<(PlaneFormat, f64)> {
+        let (w, h) = (256usize, 64usize);
+        let bgra = stripes(w, h);
+        let config = EncoderConfig {
+            codec,
+            width: w as u32,
+            height: h as u32,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            device: HwDevice::None,
+            encoder: encoder.map(Into::into),
+            full_chroma,
+            software: false,
+        };
+        let mut enc = Encoder::open(&config).ok()?;
+        assert_eq!(enc.full_chroma(), full_chroma);
+        let mut dec =
+            Decoder::open_with(codec, w as u32, h as u32, false, false, full_chroma).unwrap();
+        let input = EncoderInput::Bgra {
+            data: &bgra,
+            stride: w * 4,
+        };
+        let out = enc.encode(input, true).unwrap().unwrap();
+        let frame = dec.decode(&out.data).unwrap().unwrap();
+        Some((frame.format, cr_spread(&frame)))
+    }
+
+    #[test]
+    fn pyrowave_full_chroma_keeps_colour_detail() {
+        if !crate::pyrowave::available() {
+            eprintln!("skipping: no PyroWave");
+            return;
+        }
+        let (format, sharp) = stripes_spread(Codec::PyroWave, None, true).unwrap();
+        let (blurred_format, blurred) = stripes_spread(Codec::PyroWave, None, false).unwrap();
+        eprintln!("PyroWave Cr spread: 4:4:4 {sharp:.1}, 4:2:0 {blurred:.1}");
+        assert_eq!(format, PlaneFormat::Yuv444p);
+        assert_eq!(blurred_format, PlaneFormat::Yuv420p);
+        assert!(sharp > 100.0 && blurred < 20.0, "{sharp} vs {blurred}");
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod refine_tests {
-    use super::*;
+    use super::{tests::stripes_spread, *};
     use crate::{EncoderConfig, EncoderInput, HwDevice, encoder::Encoder};
 
     /// Text-like page: rows of glyphs drawn from a small random font.
@@ -819,56 +895,13 @@ mod refine_tests {
         }
     }
 
-    /// One-pixel red and blue stripes survive 4:4:4 (in 4:2:0 they average
-    /// to purple).
     #[test]
     fn full_chroma_keeps_colour_detail() {
-        let (w, h) = (256usize, 64usize);
-        let mut bgra = vec![0u8; w * h * 4];
-        for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            *px = if i % 2 == 0 {
-                [0, 0, 255, 255]
-            } else {
-                [255, 0, 0, 255]
-            };
-        }
-        let spread = |full_chroma: bool| -> Option<(PlaneFormat, f64)> {
-            let config = EncoderConfig {
-                codec: Codec::H264,
-                width: w as u32,
-                height: h as u32,
-                fps: 60,
-                bitrate_kbps: 20_000,
-                device: HwDevice::None,
-                encoder: Some("libx264".into()),
-                full_chroma,
-                software: false,
-            };
-            let mut enc = Encoder::open(&config).ok()?;
-            assert_eq!(enc.full_chroma(), full_chroma);
-            let mut dec = Decoder::open(Codec::H264, w as u32, h as u32, false).unwrap();
-            let input = EncoderInput::Bgra {
-                data: &bgra,
-                stride: w * 4,
-            };
-            let out = enc.encode(input, true).unwrap().unwrap();
-            let frame = dec.decode(&out.data).unwrap().unwrap();
-            // Mean difference between neighbouring Cr samples of a row.
-            let (cr, stride) = frame.plane(2);
-            let (cw, _) = frame.plane_size(2);
-            let row = &cr[stride * 8..][..cw as usize];
-            let diff: f64 = row
-                .windows(2)
-                .map(|p| (p[0] as f64 - p[1] as f64).abs())
-                .sum::<f64>()
-                / (cw - 1) as f64;
-            Some((frame.format, diff))
-        };
-        let Some((format, sharp)) = spread(true) else {
+        let Some((format, sharp)) = stripes_spread(Codec::H264, Some("libx264"), true) else {
             eprintln!("skipping: no libx264");
             return;
         };
-        let (_, blurred) = spread(false).unwrap();
+        let (_, blurred) = stripes_spread(Codec::H264, Some("libx264"), false).unwrap();
         eprintln!("Cr spread: 4:4:4 {sharp:.1}, 4:2:0 {blurred:.1}");
         assert_eq!(format, PlaneFormat::Yuv444p);
         assert!(sharp > 100.0 && blurred < 20.0, "{sharp} vs {blurred}");

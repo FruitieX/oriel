@@ -57,10 +57,19 @@ impl VkInterop {
         }))
     }
 
-    /// A set of 4:2:0 planes for a `w`×`h` frame, plus their exported
-    /// memory for PyroWave.
-    pub fn create_planes(&self, w: u32, h: u32) -> Result<(PlaneSet, [ExternalPlane; 3])> {
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    /// A set of 4:2:0 or (`full_chroma`) 4:4:4 planes for a `w`×`h` frame,
+    /// plus their exported memory for PyroWave.
+    pub fn create_planes(
+        &self,
+        w: u32,
+        h: u32,
+        full_chroma: bool,
+    ) -> Result<(PlaneSet, [ExternalPlane; 3])> {
+        let (cw, ch) = if full_chroma {
+            (w, h)
+        } else {
+            (w.div_ceil(2), h.div_ceil(2))
+        };
         let (y, ye) = self.create_plane(w, h)?;
         let (u, ue) = self.create_plane(cw, ch)?;
         let (v, ve) = self.create_plane(cw, ch)?;

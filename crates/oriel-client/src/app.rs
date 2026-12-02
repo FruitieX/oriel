@@ -2671,7 +2671,11 @@ pub(crate) fn is_back(event: &KeyEvent) -> bool {
 /// can, nor for PyroWave (4:2:0 only for now).
 fn full_chroma_codecs(wanted: bool) -> Vec<oriel_proto::Codec> {
     if wanted && !cfg!(target_os = "android") {
-        vec![oriel_proto::Codec::Hevc, oriel_proto::Codec::H264]
+        vec![
+            oriel_proto::Codec::Hevc,
+            oriel_proto::Codec::H264,
+            oriel_proto::Codec::PyroWave,
+        ]
     } else {
         Vec::new()
     }

@@ -36,14 +36,24 @@ objc2-io-surface = "=0.3.2"
 objc2-video-toolbox = "=0.3.2"
 objc2-metal = { version = "=0.3.2", default-features = false, features = [
   "std",
+  "objc2-io-surface",
   "MTLAllocation",
   "MTLCommandBuffer",
+  "MTLCommandEncoder",
   "MTLCommandQueue",
+  "MTLComputeCommandEncoder",
+  "MTLComputePipeline",
   "MTLDevice",
+  "MTLLibrary",
   "MTLPixelFormat",
   "MTLResource",
   "MTLTexture",
   "MTLTypes",
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+  "std",
+  "NSError",
+  "NSString",
 ] }
 
 # Android decodes through MediaCodec instead of FFmpeg.

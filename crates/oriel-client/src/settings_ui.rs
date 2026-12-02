@@ -700,7 +700,7 @@ fn video_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
                 |h| &mut h.pyrowave_kbps,
             );
         }
-        // PyroWave keeps its bitrate and is 4:2:0 only.
+        // PyroWave keeps its bitrate.
         let pyrowave = codec == "pyrowave";
         if !pyrowave {
             rows.toggle(
@@ -729,14 +729,20 @@ fn video_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
             }
         }
         // Android decoders rarely handle 4:4:4.
-        if !cfg!(target_os = "android") && !pyrowave {
+        if !cfg!(target_os = "android") {
             rows.toggle(
                 ui,
                 "Colour detail",
                 "Full colour resolution (4:4:4)",
-                "Keeps coloured text and thin coloured lines crisp. Needs a host \
-                 that can encode it (NVIDIA, or software encoding) and takes more \
-                 bandwidth; this computer may decode it in software",
+                if pyrowave {
+                    "Keeps coloured text and thin coloured lines crisp. PyroWave spends \
+                     part of its bitrate on the extra colour, so the picture is a little \
+                     less sharp elsewhere at the same bitrate"
+                } else {
+                    "Keeps coloured text and thin coloured lines crisp. Needs a host \
+                     that can encode it (NVIDIA, or software encoding) and takes more \
+                     bandwidth; this computer may decode it in software"
+                },
                 |c| c.full_chroma,
                 |c, v| c.full_chroma = v,
                 |h| &mut h.full_chroma,

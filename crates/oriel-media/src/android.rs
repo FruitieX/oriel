@@ -388,6 +388,7 @@ impl PyroDecoder {
         _height: u32,
         _device_uuid: [u8; 16],
         _driver_uuid: [u8; 16],
+        _full_chroma: bool,
     ) -> Result<Self> {
         bail!("PyroWave is not available on Android")
     }

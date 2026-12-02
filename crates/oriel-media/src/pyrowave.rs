@@ -57,7 +57,33 @@ struct Packet {
 }
 
 const CHROMA_420: c_int = 0;
+const CHROMA_444: c_int = 1;
 const FORMAT_YUV420P: c_int = 1;
+const FORMAT_YUV444P: c_int = 2;
+
+fn chroma(full: bool) -> c_int {
+    if full { CHROMA_444 } else { CHROMA_420 }
+}
+
+/// Create an encoder on `device`; 4:2:0 needs an even size.
+fn create_encoder(device: Handle, width: u32, height: u32, full_chroma: bool) -> Result<Handle> {
+    if !full_chroma && (!width.is_multiple_of(2) || !height.is_multiple_of(2)) {
+        bail!("PyroWave 4:2:0 needs an even size ({width}x{height})");
+    }
+    let api = api()?;
+    let mut encoder = ptr::null_mut();
+    let info = CreateInfo {
+        device,
+        width: width as c_int,
+        height: height as c_int,
+        chroma: chroma(full_chroma),
+    };
+    pw(
+        unsafe { (api.encoder_create)(&info, &mut encoder) },
+        "create PyroWave encoder",
+    )?;
+    Ok(encoder)
+}
 const SUCCESS: c_int = 0;
 
 struct Api {
@@ -329,12 +355,21 @@ impl Drop for Device {
     }
 }
 
-/// Allocate a YUV420P frame (BT.709 full range, which PyroWave's float
-/// pipeline preserves best).
-unsafe fn yuv_frame(w: c_int, h: c_int) -> Result<*mut ff::AVFrame> {
+/// The planar YUV format of 4:2:0 or (`full_chroma`) 4:4:4 frames.
+fn yuv_format(full_chroma: bool) -> ff::AVPixelFormat {
+    if full_chroma {
+        ff::AVPixelFormat::AV_PIX_FMT_YUV444P
+    } else {
+        ff::AVPixelFormat::AV_PIX_FMT_YUV420P
+    }
+}
+
+/// Allocate a YUV420P or (`full_chroma`) YUV444P frame (BT.709 full range,
+/// which PyroWave's float pipeline preserves best).
+unsafe fn yuv_frame(w: c_int, h: c_int, full_chroma: bool) -> Result<*mut ff::AVFrame> {
     unsafe {
         let mut frame = ff::av_frame_alloc();
-        (*frame).format = ff::AVPixelFormat::AV_PIX_FMT_YUV420P as c_int;
+        (*frame).format = yuv_format(full_chroma) as c_int;
         (*frame).width = w;
         (*frame).height = h;
         (*frame).colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
@@ -351,18 +386,20 @@ unsafe fn yuv_frame(w: c_int, h: c_int) -> Result<*mut ff::AVFrame> {
 unsafe fn cpu_buffer(frame: *mut ff::AVFrame) -> CpuBuffer {
     unsafe {
         let (w, h) = ((*frame).width, (*frame).height);
-        let rows = [
-            h as usize,
-            (h as usize).div_ceil(2),
-            (h as usize).div_ceil(2),
-        ];
+        let full = (*frame).format == ff::AVPixelFormat::AV_PIX_FMT_YUV444P as c_int;
+        let chroma_rows = if full {
+            h as usize
+        } else {
+            (h as usize).div_ceil(2)
+        };
+        let rows = [h as usize, chroma_rows, chroma_rows];
         let mut b = CpuBuffer {
             data: [ptr::null_mut(); 3],
             row_stride_in_bytes: [0; 3],
             plane_size_in_bytes: [0; 3],
             width: w,
             height: h,
-            format: FORMAT_YUV420P,
+            format: if full { FORMAT_YUV444P } else { FORMAT_YUV420P },
         };
         for (i, rows) in rows.into_iter().enumerate() {
             b.data[i] = (*frame).data[i].cast();
@@ -386,8 +423,10 @@ pub struct PyroEncoder {
     gpu: Option<dmabuf::GpuInput>,
     /// Zero-copy input from pixel buffers.
     #[cfg(target_os = "macos")]
-    gpu: Option<crate::videotoolbox::Nv12Converter>,
+    gpu: Option<MacInput>,
     _device: Device,
+    /// Colour at full resolution (4:4:4).
+    full_chroma: bool,
     sws: *mut ff::SwsContext,
     frame: *mut ff::AVFrame,
     max_bytes: usize,
@@ -399,27 +438,22 @@ pub struct PyroEncoder {
 unsafe impl Send for PyroEncoder {}
 
 impl PyroEncoder {
-    pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
-        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-            bail!("PyroWave 4:2:0 needs an even size ({width}x{height})");
-        }
-        let api = api()?;
+    /// An encoder taking BGRA frames from the CPU; with `full_chroma`, it
+    /// keeps colour at full resolution (4:4:4).
+    pub fn new(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        full_chroma: bool,
+    ) -> Result<Self> {
         let device = Device::new()?;
-        let mut encoder = ptr::null_mut();
-        let info = CreateInfo {
-            device: device.0,
-            width: width as c_int,
-            height: height as c_int,
-            chroma: CHROMA_420,
-        };
-        pw(
-            unsafe { (api.encoder_create)(&info, &mut encoder) },
-            "create PyroWave encoder",
-        )?;
+        let encoder = create_encoder(device.0, width, height, full_chroma)?;
         let mut enc = Self {
             encoder,
             gpu: None,
             _device: device,
+            full_chroma,
             sws: ptr::null_mut(),
             frame: ptr::null_mut(),
             max_bytes: 0,
@@ -428,14 +462,14 @@ impl PyroEncoder {
             packets: Vec::new(),
         };
         unsafe {
-            enc.frame = yuv_frame(width as c_int, height as c_int)?;
+            enc.frame = yuv_frame(width as c_int, height as c_int, full_chroma)?;
             enc.sws = ff::sws_getContext(
                 width as c_int,
                 height as c_int,
                 ff::AVPixelFormat::AV_PIX_FMT_BGRA,
                 width as c_int,
                 height as c_int,
-                ff::AVPixelFormat::AV_PIX_FMT_YUV420P,
+                yuv_format(full_chroma),
                 ff::SwsFlags::SWS_POINT as c_int,
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -454,6 +488,11 @@ impl PyroEncoder {
     /// Whether frames are passed in GPU memory.
     pub fn is_zero_copy(&self) -> bool {
         self.gpu.is_some()
+    }
+
+    /// Whether colour is encoded at full resolution (4:4:4).
+    pub fn full_chroma(&self) -> bool {
+        self.full_chroma
     }
 
     pub fn set_bitrate(&mut self, kbps: u32) {
@@ -556,6 +595,8 @@ pub struct PyroDecoder {
     gpu_value: u64,
     _device: Device,
     size: (u32, u32),
+    /// Colour at full resolution (4:4:4).
+    full_chroma: bool,
     /// Metal port: textures to decode into, read back to the CPU.
     #[cfg(target_os = "macos")]
     metal: Option<metal::Readback>,
@@ -582,7 +623,9 @@ pub const EXTERNAL_MEMORY_HANDLE: ash::vk::ExternalMemoryHandleTypeFlags = if cf
 unsafe impl Send for PyroDecoder {}
 
 impl PyroDecoder {
-    pub fn new(width: u32, height: u32) -> Result<Self> {
+    /// A decoder for frames with colour at half (4:2:0) or, with
+    /// `full_chroma`, full resolution (4:4:4).
+    pub fn new(width: u32, height: u32, full_chroma: bool) -> Result<Self> {
         let api = api()?;
         let device = Device::new()?;
         let mut decoder = ptr::null_mut();
@@ -590,7 +633,7 @@ impl PyroDecoder {
             device: device.0,
             width: width as c_int,
             height: height as c_int,
-            chroma: CHROMA_420,
+            chroma: chroma(full_chroma),
             fragment_path: false,
         };
         pw(
@@ -604,6 +647,7 @@ impl PyroDecoder {
             gpu_value: 0,
             _device: device,
             size: (width, height),
+            full_chroma,
             #[cfg(target_os = "macos")]
             metal: None,
         })
@@ -617,6 +661,7 @@ impl PyroDecoder {
         height: u32,
         device_uuid: [u8; 16],
         driver_uuid: [u8; 16],
+        full_chroma: bool,
     ) -> Result<Self> {
         let api = api()?;
         let device = Device::on_uuid(device_uuid, driver_uuid, gpu::QUEUE_GLOBAL_PRIORITY_MEDIUM)?;
@@ -625,7 +670,7 @@ impl PyroDecoder {
             device: device.0,
             width: width as c_int,
             height: height as c_int,
-            chroma: CHROMA_420,
+            chroma: chroma(full_chroma),
             fragment_path: false,
         };
         pw(
@@ -659,6 +704,7 @@ impl PyroDecoder {
             gpu_value: 0,
             _device: device,
             size: (width, height),
+            full_chroma,
         })
     }
 
@@ -780,9 +826,13 @@ impl PyroDecoder {
             return Ok(None);
         }
         unsafe {
-            let frame = yuv_frame(self.size.0 as c_int, self.size.1 as c_int)?;
-            let decoded =
-                DecodedFrame::from_raw(frame, PlaneFormat::Yuv420p, ColorMatrix::Bt709, true);
+            let frame = yuv_frame(self.size.0 as c_int, self.size.1 as c_int, self.full_chroma)?;
+            let format = if self.full_chroma {
+                PlaneFormat::Yuv444p
+            } else {
+                PlaneFormat::Yuv420p
+            };
+            let decoded = DecodedFrame::from_raw(frame, format, ColorMatrix::Bt709, true);
             let buffers = cpu_buffer(frame);
             #[cfg(not(target_os = "macos"))]
             pw(
@@ -792,7 +842,11 @@ impl PyroDecoder {
             #[cfg(target_os = "macos")]
             {
                 if self.metal.is_none() {
-                    self.metal = Some(metal::Readback::new(self.size.0, self.size.1)?);
+                    self.metal = Some(metal::Readback::new(
+                        self.size.0,
+                        self.size.1,
+                        self.full_chroma,
+                    )?);
                 }
                 let readback = self.metal.as_ref().unwrap();
                 let decoder = self.decoder;
@@ -1098,11 +1152,13 @@ mod dmabuf {
 #[cfg(target_os = "linux")]
 impl PyroEncoder {
     /// Zero-copy encoder for captured DMA-BUFs.
-    pub fn new_dmabuf(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
-        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-            bail!("PyroWave 4:2:0 needs an even size ({width}x{height})");
-        }
-        let api = api()?;
+    pub fn new_dmabuf(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        full_chroma: bool,
+    ) -> Result<Self> {
         let (device_uuid, driver_uuid) = crate::dmabuf::gpu_uuids()?;
         // HIGH priority: encoding does not wait behind a game's rendering.
         // It can need privileges, so fall back to normal.
@@ -1110,21 +1166,13 @@ impl PyroEncoder {
             .or_else(|_| {
                 Device::on_uuid(device_uuid, driver_uuid, gpu::QUEUE_GLOBAL_PRIORITY_MEDIUM)
             })?;
-        let mut encoder = ptr::null_mut();
-        let info = CreateInfo {
-            device: device.0,
-            width: width as c_int,
-            height: height as c_int,
-            chroma: CHROMA_420,
-        };
-        pw(
-            unsafe { (api.encoder_create)(&info, &mut encoder) },
-            "create PyroWave encoder",
-        )?;
+        // PyroWave converts the captured BGRA itself, to either subsampling.
+        let encoder = create_encoder(device.0, width, height, full_chroma)?;
         let mut enc = Self {
             encoder,
             gpu: Some(dmabuf::GpuInput::new(device.0, (width, height))),
             _device: device,
+            full_chroma,
             sws: ptr::null_mut(),
             frame: ptr::null_mut(),
             max_bytes: 0,
@@ -1335,29 +1383,22 @@ impl PyroEncoder {
         height: u32,
         fps: u32,
         bitrate_kbps: u32,
+        full_chroma: bool,
     ) -> Result<Self> {
         use windows::{Win32::Graphics::Direct3D11::ID3D11Device, core::Interface};
         let d3d = unsafe { ID3D11Device::from_raw_borrowed(&device) }
             .ok_or_else(|| anyhow!("null D3D11 device"))?;
         let luid = d3d11::adapter_luid(d3d)?;
-        let api = api()?;
         let device = Device::on_adapter(luid)?;
         let gpu = d3d11::GpuInput::new(d3d, device.0, (width, height))?;
-        let mut encoder = ptr::null_mut();
-        let info = CreateInfo {
-            device: device.0,
-            width: width as c_int,
-            height: height as c_int,
-            chroma: CHROMA_420,
-        };
-        pw(
-            unsafe { (api.encoder_create)(&info, &mut encoder) },
-            "create PyroWave encoder",
-        )?;
+        // PyroWave converts the shared BGRA texture itself, to either
+        // subsampling.
+        let encoder = create_encoder(device.0, width, height, full_chroma)?;
         let mut enc = Self {
             encoder,
             gpu: Some(gpu),
             _device: device,
+            full_chroma,
             sws: ptr::null_mut(),
             frame: ptr::null_mut(),
             max_bytes: 0,
@@ -1391,9 +1432,19 @@ impl PyroEncoder {
 #[cfg(target_os = "macos")]
 impl PyroEncoder {
     /// Zero-copy encoder for captured pixel buffers.
-    pub fn new_pixel_buffers(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
-        let converter = crate::videotoolbox::Nv12Converter::new(width, height)?;
-        let mut enc = Self::new(width, height, fps, bitrate_kbps)?;
+    pub fn new_pixel_buffers(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        full_chroma: bool,
+    ) -> Result<Self> {
+        let converter = if full_chroma {
+            MacInput::Planes(crate::videotoolbox::Yuv444Converter::new(width, height)?)
+        } else {
+            MacInput::Nv12(crate::videotoolbox::Nv12Converter::new(width, height)?)
+        };
+        let mut enc = Self::new(width, height, fps, bitrate_kbps, full_chroma)?;
         enc.gpu = Some(converter);
         Ok(enc)
     }
@@ -1401,12 +1452,18 @@ impl PyroEncoder {
     pub fn encode_pixel_buffer(&mut self, buf: &crate::PixelBuffer) -> Result<EncodedFrame> {
         let started = Instant::now();
         // Kept until `finish` has waited for the GPU.
-        let nv12 = self
+        let input = match self
             .gpu
             .as_ref()
             .ok_or_else(|| anyhow!("not an encoder for pixel buffers"))?
-            .convert(buf)?;
-        let planes = [nv12.surface()?, ptr::null_mut(), ptr::null_mut()];
+        {
+            MacInput::Nv12(c) => vec![c.convert(buf)?],
+            MacInput::Planes(c) => c.convert(buf)?.into(),
+        };
+        let mut planes = [ptr::null_mut(); 3];
+        for (plane, buffer) in planes.iter_mut().zip(&input) {
+            *plane = buffer.surface()?;
+        }
         let rate = RateControl {
             maximum_bitstream_size: self.max_bytes,
         };
@@ -1417,6 +1474,14 @@ impl PyroEncoder {
         )?;
         self.finish(started)
     }
+}
+
+/// How captured pixel buffers become PyroWave's input on a Mac: one NV12
+/// surface (4:2:0), or three single-plane ones (4:4:4).
+#[cfg(target_os = "macos")]
+enum MacInput {
+    Nv12(crate::videotoolbox::Nv12Converter),
+    Planes(crate::videotoolbox::Yuv444Converter),
 }
 
 /// PyroWave's Metal port decodes into textures only: decode into shared
@@ -1440,14 +1505,19 @@ mod metal {
     }
 
     impl Readback {
-        /// Planes for a `width` x `height` 4:2:0 frame, on the system's
-        /// default GPU (which PyroWave's default device also uses).
-        pub fn new(width: u32, height: u32) -> Result<Self> {
+        /// Planes for a `width` x `height` 4:2:0 or (`full_chroma`) 4:4:4
+        /// frame, on the system's default GPU (which PyroWave's default
+        /// device also uses).
+        pub fn new(width: u32, height: u32, full_chroma: bool) -> Result<Self> {
             let device = MTLCreateSystemDefaultDevice().context("no Metal device")?;
             let queue = device.newCommandQueue().context("create a Metal queue")?;
             let (w, h) = (width as usize, height as usize);
-            let half = (w.div_ceil(2), h.div_ceil(2));
-            let sizes = [(w, h), half, half];
+            let chroma = if full_chroma {
+                (w, h)
+            } else {
+                (w.div_ceil(2), h.div_ceil(2))
+            };
+            let sizes = [(w, h), chroma, chroma];
             let plane = |(w, h): (usize, usize)| -> Result<_> {
                 // SAFETY: a plain descriptor for a 2D texture.
                 let desc = unsafe {

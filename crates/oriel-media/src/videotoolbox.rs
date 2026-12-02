@@ -13,6 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
 };
@@ -32,6 +33,14 @@ use objc2_core_video::{
     kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelBufferHeightKey,
     kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
     kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_OneComponent8,
+};
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLLibrary, MTLPixelFormat, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
+    MTLTextureUsage,
 };
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTPixelTransferSession, VTSessionSetProperty,
@@ -680,6 +689,168 @@ impl Drop for Nv12Converter {
     }
 }
 
+/// Converts captured frames to full-range BT.709 Y, Cb and Cr planes at full
+/// resolution (4:4:4) with a Metal compute pass: PyroWave's Metal encoder
+/// takes 4:4:4 only as three single-plane surfaces, which VideoToolbox does
+/// not make.
+pub(crate) struct Yuv444Converter {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pool: CFRetained<CVPixelBufferPool>,
+    size: (usize, usize),
+}
+
+// SAFETY: used from one thread at a time.
+unsafe impl Send for Yuv444Converter {}
+
+const YUV444_SHADER: &str = r"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void bgra_to_yuv444(texture2d<float, access::read> src [[texture(0)]],
+                           texture2d<float, access::write> y [[texture(1)]],
+                           texture2d<float, access::write> cb [[texture(2)]],
+                           texture2d<float, access::write> cr [[texture(3)]],
+                           uint2 at [[thread_position_in_grid]]) {
+    if (at.x >= y.get_width() || at.y >= y.get_height()) {
+        return;
+    }
+    float3 c = src.read(at).rgb;
+    // BT.709, full range.
+    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    y.write(float4(luma), at);
+    cb.write(float4((c.b - luma) / 1.8556 + 0.5), at);
+    cr.write(float4((c.r - luma) / 1.5748 + 0.5), at);
+}
+";
+
+impl Yuv444Converter {
+    pub(crate) fn new(width: u32, height: u32) -> Result<Self> {
+        let device = MTLCreateSystemDefaultDevice().context("no Metal device")?;
+        let queue = device.newCommandQueue().context("create a Metal queue")?;
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(YUV444_SHADER), None)
+            .map_err(|e| anyhow::anyhow!("cannot build the 4:4:4 shader: {e}"))?;
+        let function = library
+            .newFunctionWithName(&NSString::from_str("bgra_to_yuv444"))
+            .context("no 4:4:4 shader function")?;
+        let pipeline = device
+            .newComputePipelineStateWithFunction_error(&function)
+            .map_err(|e| anyhow::anyhow!("cannot set up the 4:4:4 shader: {e}"))?;
+        let (w, h) = (width as usize, height as usize);
+        let attributes = buffer_attributes(kCVPixelFormatType_OneComponent8, w, h);
+        let mut raw = ptr::null_mut();
+        // SAFETY: valid arguments; the pool is released by `CFRetained`.
+        let pool = unsafe {
+            status(
+                CVPixelBufferPool::create(
+                    None,
+                    None,
+                    Some(attributes.as_opaque()),
+                    NonNull::from(&mut raw),
+                ),
+                "CVPixelBufferPoolCreate",
+            )?;
+            CFRetained::from_raw(NonNull::new(raw).context("no pool")?)
+        };
+        Ok(Self {
+            device,
+            queue,
+            pipeline,
+            pool,
+            size: (w, h),
+        })
+    }
+
+    /// A texture on plane 0 of `buffer`'s surface.
+    fn texture(
+        &self,
+        buffer: &PixelBuffer,
+        format: MTLPixelFormat,
+        usage: MTLTextureUsage,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let surface = CVPixelBufferGetIOSurface(Some(&buffer.0)).context("no IOSurface")?;
+        // SAFETY: a plain descriptor for a 2D texture.
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                format,
+                self.size.0,
+                self.size.1,
+                false,
+            )
+        };
+        desc.setUsage(usage);
+        desc.setStorageMode(MTLStorageMode::Shared);
+        self.device
+            .newTextureWithDescriptor_iosurface_plane(&desc, &surface, 0)
+            .context("cannot use a surface as a Metal texture")
+    }
+
+    /// Convert `src` (BGRA) into new Y, Cb and Cr buffers, waiting for the
+    /// GPU to finish.
+    pub(crate) fn convert(&self, src: &PixelBuffer) -> Result<[PixelBuffer; 3]> {
+        let plane = || -> Result<PixelBuffer> {
+            let mut raw = ptr::null_mut();
+            // SAFETY: as in `new`.
+            unsafe {
+                status(
+                    CVPixelBufferPool::create_pixel_buffer(
+                        None,
+                        &self.pool,
+                        NonNull::from(&mut raw),
+                    ),
+                    "CVPixelBufferPoolCreatePixelBuffer",
+                )?;
+                Ok(PixelBuffer(CFRetained::from_raw(
+                    NonNull::new(raw).context("no pixel buffer")?,
+                )))
+            }
+        };
+        let planes = [plane()?, plane()?, plane()?];
+        let input = self.texture(src, MTLPixelFormat::BGRA8Unorm, MTLTextureUsage::ShaderRead)?;
+        let outputs = planes
+            .iter()
+            .map(|p| self.texture(p, MTLPixelFormat::R8Unorm, MTLTextureUsage::ShaderWrite))
+            .collect::<Result<Vec<_>>>()?;
+        let command_buffer = self
+            .queue
+            .commandBuffer()
+            .context("create a Metal command buffer")?;
+        let encoder = command_buffer
+            .computeCommandEncoder()
+            .context("create a Metal compute encoder")?;
+        encoder.setComputePipelineState(&self.pipeline);
+        // SAFETY: the textures outlive the command buffer, which is waited for.
+        unsafe {
+            encoder.setTexture_atIndex(Some(&input), 0);
+            for (i, t) in outputs.iter().enumerate() {
+                encoder.setTexture_atIndex(Some(t), i + 1);
+            }
+        }
+        const GROUP: usize = 16;
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: self.size.0.div_ceil(GROUP),
+                height: self.size.1.div_ceil(GROUP),
+                depth: 1,
+            },
+            MTLSize {
+                width: GROUP,
+                height: GROUP,
+                depth: 1,
+            },
+        );
+        encoder.endEncoding();
+        command_buffer.commit();
+        command_buffer.waitUntilCompleted();
+        if command_buffer.status() != MTLCommandBufferStatus::Completed {
+            bail!("the 4:4:4 conversion failed: {:?}", command_buffer.error());
+        }
+        Ok(planes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use objc2_core_video::kCVImageBufferTransferFunction_sRGB;
@@ -693,6 +864,48 @@ mod tests {
         append_nals(&mut out, &[0, 0, 0, 2, 1, 2, 0, 0, 0, 1, 3], 4).unwrap();
         assert_eq!(out, [9, 0, 0, 0, 1, 1, 2, 0, 0, 0, 1, 3]);
         assert!(append_nals(&mut out, &[0, 0, 0, 9, 1], 4).is_err());
+    }
+
+    /// PyroWave keeps colour at full resolution from pixel buffers too.
+    #[test]
+    fn pyrowave_pixel_buffers_keep_full_chroma() {
+        if !crate::pyrowave::available() {
+            eprintln!("skipping: no PyroWave");
+            return;
+        }
+        let (w, h) = (256u32, 64u32);
+        let bgra = crate::decoder::tests::stripes(w as usize, h as usize);
+        let buffer = PixelBuffer::from_bgra(&bgra, w as usize * 4, (w, h)).unwrap();
+        for full_chroma in [true, false] {
+            let mut enc = Encoder::open(&EncoderConfig {
+                codec: Codec::PyroWave,
+                width: w,
+                height: h,
+                fps: 60,
+                bitrate_kbps: 20_000,
+                device: HwDevice::CoreVideo,
+                encoder: None,
+                full_chroma,
+                software: false,
+            })
+            .unwrap();
+            assert!(!enc.wants_cpu_input());
+            assert_eq!(enc.full_chroma(), full_chroma);
+            let out = enc
+                .encode(EncoderInput::PixelBuffer(&buffer), true)
+                .unwrap()
+                .unwrap();
+            let mut dec =
+                Decoder::open_with(Codec::PyroWave, w, h, false, false, full_chroma).unwrap();
+            let frame = dec.decode(&out.data).unwrap().unwrap();
+            let spread = crate::decoder::tests::cr_spread(&frame);
+            eprintln!("full_chroma {full_chroma}: Cr spread {spread:.1}");
+            if full_chroma {
+                assert!(spread > 100.0, "{spread}");
+            } else {
+                assert!(spread < 20.0, "{spread}");
+            }
+        }
     }
 
     /// Blocks of different colours come out of every encoder that takes
