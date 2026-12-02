@@ -8,7 +8,7 @@ mod gamepad;
 mod gnome;
 pub mod input;
 #[cfg(target_os = "macos")]
-mod mac;
+pub mod mac;
 mod modes;
 mod pipeline;
 mod ratecontrol;

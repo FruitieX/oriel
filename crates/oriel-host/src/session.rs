@@ -111,7 +111,7 @@ pub async fn run(
         (options.source == crate::capture::SourceKind::Auto).then(crate::mac::keep_awake);
     #[cfg(target_os = "macos")]
     if options.source == crate::capture::SourceKind::Auto
-        && let Some(text) = crate::mac::missing_permissions()
+        && let Some(text) = crate::mac::missing_permissions_notice()
     {
         tracing::warn!("{text}");
         ctl.send(&HostMsg::Notice { text }).await?;

@@ -41,6 +41,18 @@ pub struct SharedClient {
     pub codec: Option<String>,
 }
 
+/// Something the system does not let this computer's host do until the user
+/// allows it in the system's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingPermission {
+    /// Its name in the settings.
+    pub name: &'static str,
+    /// What it is for: "to show the screen".
+    pub purpose: &'static str,
+    /// Opens the settings at it.
+    pub settings_url: &'static str,
+}
+
 /// Lets the app start, stop and watch hosting this computer.
 pub trait HostControl {
     fn start(&mut self) -> Result<()>;
@@ -56,6 +68,10 @@ pub trait HostControl {
     fn pairing_pin(&self) -> Option<String>;
     /// Stop accepting pairing requests.
     fn stop_pairing(&mut self);
+    /// What the user still has to allow for sharing to work (macOS).
+    fn missing_permissions(&self) -> Vec<MissingPermission> {
+        Vec::new()
+    }
     /// Whether hosting ends when the app quits (not for a service).
     fn stops_with_app(&self) -> bool {
         true
@@ -1075,6 +1091,24 @@ impl Launcher {
                 ui.label(egui::RichText::new(host.description()).color(MUTED));
                 if !running {
                     return;
+                }
+                let missing = host.missing_permissions();
+                if !missing.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Allow oriel in System Settings, then quit and reopen it:",
+                        )
+                        .color(AMBER),
+                    );
+                    for p in missing {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button(p.name).clicked() {
+                                crate::hub::open_url(p.settings_url);
+                            }
+                            ui.label(egui::RichText::new(p.purpose).color(MUTED));
+                        });
+                    }
                 }
                 ui.add_space(6.0);
                 match host.pairing_pin() {
