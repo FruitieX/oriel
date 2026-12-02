@@ -8,6 +8,7 @@
 | `oriel-net` | Identity certificates, trust stores, QUIC endpoints, framing, PIN pairing |
 | `oriel-media` | FFmpeg encoder/decoder (raw `ffmpeg-sys-next`) |
 | `oriel-audio` | Audio capture (cpal, WASAPI loopback), Opus, jitter-buffered playback |
+| `oriel-sck` | ScreenCaptureKit streams (macOS), for the screen and system sound |
 | `oriel-host` | Capture backends, input injection, capture→encode pipeline, sessions |
 | `oriel-client` | Viewer window (winit, wgpu, egui), decoder thread, headless mode |
 | `oriel` | The CLI binary |
@@ -114,6 +115,34 @@ releases it before switching to a physical display.
 Testing without a desktop: run PipeWire, WirePlumber (plus a null sink for
 audio) and `gnome-shell --headless --wayland --virtual-monitor 1920x1080`
 inside `dbus-run-session`, then `oriel host` there (`XDG_CURRENT_DESKTOP=GNOME`).
+
+## macOS host
+
+ScreenCaptureKit (`oriel-sck`, `capture/macos.rs`) delivers BGRA frames in
+IOSurfaces, only when the screen changed, and they stay on the GPU:
+
+- H.264 and HEVC: `oriel-media/src/videotoolbox.rs` hands them to a
+  low-latency VideoToolbox session. It does not go through FFmpeg, whose
+  wrapper holds back a frame and cannot change the bitrate of a running
+  encoder.
+- PyroWave: a `VTPixelTransferSession` converts them to full-range NV12 for
+  the Metal encoder.
+
+Frames are relabelled from sRGB to BT.709 first (`PixelBuffer::new`).
+VideoToolbox otherwise converts between the two curves, which darkens the
+midtones.
+
+System sound comes from a second ScreenCaptureKit stream
+(`oriel-audio/src/mac.rs`), so it needs no permission of its own; a chosen
+output device is recorded through cpal instead. Input is posted as Quartz
+events (`input/macos.rs`), which macOS drops silently without the
+Accessibility permission. `server::run_with` asks for the permissions when
+sharing starts, as later there may be nobody at the Mac.
+
+The virtual display is CoreGraphics' undocumented `CGVirtualDisplay`
+(`capture/virtual_display.rs`), looked up at run time. As on Windows, the
+session switches to it when no display shows a picture
+(`Event::NoPicture`).
 
 ## Client
 

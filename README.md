@@ -37,8 +37,10 @@ the Windows service and the Android app in detail.
   opens the start window shown above, where you pair with and connect to
   computers, and share this one.
 - Hosts run on Windows (Desktop Duplication, encoding with NVENC, AMF, Quick
-  Sync or Media Foundation via FFmpeg) and on Linux under GNOME (Mutter's
-  remote desktop API and PipeWire, zero-copy VAAPI encoding). On Windows, an installer
+  Sync or Media Foundation via FFmpeg), on Linux under GNOME (Mutter's
+  remote desktop API and PipeWire, zero-copy VAAPI encoding) and on macOS 14
+  or later (ScreenCaptureKit, zero-copy VideoToolbox encoding; see
+  [Sharing a Mac](docs/usage.md#sharing-a-mac)). On Windows, an installer
   sets oriel up as a service, so the sign-in, lock and UAC screens can be
   shared too, with a tray app to control it.
 - Clients run on Linux (Wayland and X11), Windows and macOS.

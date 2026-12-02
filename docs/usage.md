@@ -95,6 +95,39 @@ oriel.exe service pair         # prints a single-use PIN valid for ten minutes
 The service keeps its own identity and pairings in `C:\ProgramData\oriel`
 (logs: `oriel-service.log`, `oriel-host.log`).
 
+## Sharing a Mac
+
+Build `oriel.app` on the Mac with `scripts/package-macos.sh` (in
+`nix develop`), move it to Applications and click Share. macOS then asks for
+two permissions, under System Settings → Privacy & Security:
+
+- **Screen & System Audio Recording** for the picture and sound
+- **Accessibility** for the mouse and keyboard
+
+While one is missing, the app lists it with a button that opens its
+settings. Quit and reopen oriel after allowing them. `oriel host` in a
+terminal uses the terminal's permissions instead.
+
+The app is signed ad hoc, so macOS may take each new build for another app:
+the switches look on but nothing works. Reset them and allow oriel again:
+
+```sh
+tccutil reset ScreenCapture org.fruitiex.oriel
+tccutil reset Accessibility org.fruitiex.oriel
+```
+
+What differs from other hosts:
+
+- The extra display uses an undocumented part of macOS, which an update may
+  break. It is also streamed when no display shows a picture.
+- oriel keeps the displays on during a session, but does not keep a MacBook
+  awake when its lid is closed.
+- The app runs in your session, so there is nothing to connect to before you
+  log in.
+- Gamepads and the client's microphone are not passed on.
+- macOS does not tell when a game captures the mouse: switch to captured
+  mouse mode yourself.
+
 ## Managing pairings
 
 Without `--pair`, the host only accepts already paired clients. `oriel hosts`,

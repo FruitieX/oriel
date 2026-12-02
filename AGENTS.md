@@ -50,6 +50,17 @@ Read [docs/architecture.md](docs/architecture.md) first.
   call: the client decodes into shared R8 Metal textures and copies the
   planes out (`pyrowave.rs`, `mod metal`). Test it with a test-pattern host
   on the same Mac (`--codec pyrowave`) and `oriel connect … --headless`.
+- The macOS host is tested by `scripts/test-macos-host.sh` (on a Mac, in
+  `nix develop`; the terminal needs the Screen Recording and Accessibility
+  permissions): it shares the real screen with a client on the same Mac, once
+  per codec, and leaves logs and screenshots to compare in
+  `dist/macos-test`. `macos.yml` runs it for pull requests and by hand
+  (`gh workflow run macos.yml --ref <branch>`; artifact `macos-test`), not on
+  pushes to `main`. The runner's virtual GPU has no PyroWave, so that falls
+  back to HEVC there, and the script does not cover the virtual display or
+  display modes.
+- Logs of the installed Mac app: `open --env ORIEL_LOG=info,oriel_host=debug
+  /Applications/oriel.app --args --log-file /tmp/oriel.log`.
 - Windows is tested on the owner's Windows PC through the Samba
   share: `dist/windows` is `Y:\projects\oriel\dist\windows` there. Once
   the owner has started `run-host.bat`, every `build-windows.sh` run
