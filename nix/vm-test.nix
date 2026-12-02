@@ -1,10 +1,28 @@
-# A virtual machine with the kernel's virtual video codec (vicodec), which
-# has the same interface as ARM hardware decoders, for testing
-# crates/oriel-media/src/v4l2.rs without such a machine. Its codec is a toy
-# (FWHT). Run by scripts/test-v4l2.sh, which passes the test program.
-{ pkgs, test }:
+# A virtual machine for tests that need a kernel of their own. Run by
+# scripts/test-vm.sh, which passes the test programs.
+#
+# It has the kernel's virtual video codec (vicodec), which has the same
+# interface as ARM hardware decoders, for crates/oriel-media/src/v4l2.rs. Its
+# codec is a toy (FWHT). As root there, crates/oriel-xr/src/input.rs can make
+# keyboards and mice to read.
+{
+  pkgs,
+  media,
+  xr,
+}:
+let
+  libraries = pkgs.lib.makeLibraryPath (
+    with pkgs;
+    [
+      ffmpeg_8
+      alsa-lib
+      pipewire
+      systemd
+    ]
+  );
+in
 pkgs.testers.runNixOSTest {
-  name = "oriel-v4l2";
+  name = "oriel-vm";
   nodes.machine =
     { config, pkgs, ... }:
     let
@@ -68,10 +86,13 @@ pkgs.testers.runNixOSTest {
         )
     print(machine.succeed(
         "ORIEL_TEST_VICODEC=$(cat /tmp/decoder) ORIEL_TEST_FWHT=/tmp/list RUST_BACKTRACE=1"
-        " LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath [ pkgs.ffmpeg_8 ]}"
-        " timeout 60 ${test} virtual_codec --nocapture 2>&1"
+        " LD_LIBRARY_PATH=${libraries} timeout 60 ${media} virtual_codec --nocapture 2>&1"
     ))
     print(machine.succeed("dmesg | tail -n 20"))
+    print(machine.succeed(
+        "modprobe uinput; RUST_BACKTRACE=1 LD_LIBRARY_PATH=${libraries}"
+        " timeout 60 ${xr} reads_keyboards --nocapture 2>&1 | tee /dev/stderr"
+    ))
     machine.fail("dmesg | grep -E 'WARNING|BUG|Oops'")
   '';
 }

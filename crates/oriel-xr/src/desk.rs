@@ -475,6 +475,9 @@ impl Desk {
             self.keys.remove(&usage);
             self.swallowed.insert(usage);
             out.extend(self.release());
+            if self.grab.take().is_some() {
+                out.push(Out::Command(Command::Moved));
+            }
             out.push(Out::Command(*command));
             return out;
         }

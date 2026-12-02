@@ -838,7 +838,7 @@ impl Drop for V4l2Decoder {
 mod tests {
     use super::*;
 
-    /// Through the kernel's virtual codec (see `nix/v4l2-test.nix`, which
+    /// Through the kernel's virtual codec (see `nix/vm-test.nix`, which
     /// runs this in a virtual machine); skipped without it. The stream has a
     /// change of size in the middle, and its luma is known.
     #[test]

@@ -314,3 +314,175 @@ fn publish(sources: &HashMap<PathBuf, Source>, shared: &Shared, denied: Option<b
         denied: denied.unwrap_or(devices.denied),
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use evdev::{AttributeSet, InputId, uinput::VirtualDevice};
+    use glam::Vec2;
+
+    use super::*;
+    use crate::{
+        desk::{Panel, Pointer},
+        layout::{self, Screen},
+    };
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn event(kind: evdev::EventType, code: u16, value: i32) -> evdev::InputEvent {
+        evdev::InputEvent::new(kind.0, code, value)
+    }
+
+    /// With devices made through uinput, which takes root (see
+    /// scripts/test-vm.sh); skipped without.
+    #[test]
+    fn reads_keyboards_and_mice() {
+        let id = || InputId::new(BusType::BUS_BLUETOOTH, 1, 2, 3);
+        let keyboard = (|| {
+            let mut keys = AttributeSet::<KeyCode>::new();
+            for code in 1..200 {
+                keys.insert(KeyCode::new(code));
+            }
+            VirtualDevice::builder()?
+                .name("oriel test keyboard")
+                .input_id(id())
+                .with_keys(&keys)?
+                .build()
+        })();
+        let mut keyboard = match keyboard {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("skipping: no uinput ({e})");
+                return;
+            }
+        };
+        let mut mouse = VirtualDevice::builder()
+            .unwrap()
+            .name("oriel test mouse")
+            .input_id(id())
+            .with_keys(&AttributeSet::from_iter([
+                KeyCode::BTN_LEFT,
+                KeyCode::BTN_RIGHT,
+            ]))
+            .unwrap()
+            .with_relative_axes(&AttributeSet::from_iter([
+                RelativeAxisCode::REL_X,
+                RelativeAxisCode::REL_Y,
+                RelativeAxisCode::REL_WHEEL,
+            ]))
+            .unwrap()
+            .build()
+            .unwrap();
+        let (tx, commands) = crossbeam_channel::unbounded();
+        let shared = Shared::new(tx);
+        for (i, placement) in layout::row(2).into_iter().enumerate() {
+            shared.desk.lock().add(Panel {
+                surface: i as u32 + 1,
+                screen: Screen {
+                    placement,
+                    pixels: (1920, 1080),
+                },
+                cursor: None,
+            });
+        }
+        let thread = spawn(shared.clone()).unwrap();
+        until("devices are found", || {
+            let d = shared.devices.lock();
+            d.keyboards.iter().any(|n| n == "oriel test keyboard")
+                && d.mice.iter().any(|n| n == "oriel test mouse")
+        });
+        let mut press = |code: u16, value: i32| {
+            keyboard
+                .emit(&[event(evdev::EventType::KEY, code, value)])
+                .unwrap()
+        };
+        let pointer = || match shared.desk.lock().pointer() {
+            Pointer::Panel(i, at) => (i, at),
+            other => panic!("{other:?}"),
+        };
+
+        // Not while something else has the headset.
+        let start = pointer();
+        mouse
+            .emit(&[event(
+                evdev::EventType::RELATIVE,
+                RelativeAxisCode::REL_X.0,
+                50,
+            )])
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(pointer(), start);
+
+        shared.focused.store(true, Ordering::Relaxed);
+        let path = mouse
+            .enumerate_dev_nodes_blocking()
+            .unwrap()
+            .flatten()
+            .next()
+            .unwrap();
+        until("the mouse is taken", || {
+            let mut other = Device::open(&path).unwrap();
+            other.grab().is_err()
+        });
+        mouse
+            .emit(&[
+                event(evdev::EventType::RELATIVE, RelativeAxisCode::REL_X.0, 50),
+                event(evdev::EventType::RELATIVE, RelativeAxisCode::REL_Y.0, -20),
+            ])
+            .unwrap();
+        until("the pointer moves", || {
+            let (i, at) = pointer();
+            let by: Vec2 = at - start.1;
+            i == 0 && by.x > 10.0 && by.y < -4.0
+        });
+        press(KeyCode::KEY_A.code(), 1);
+        until("a key goes down", || {
+            shared.desk.lock().keys_down() == [keys::A]
+        });
+        press(KeyCode::KEY_A.code(), 0);
+        for key in [
+            KeyCode::KEY_LEFTCTRL,
+            KeyCode::KEY_LEFTALT,
+            KeyCode::KEY_LEFTSHIFT,
+        ] {
+            press(key.code(), 1);
+        }
+        until("screens can be moved", || shared.desk.lock().arranging());
+        let before = shared.desk.lock().placements()[0];
+        mouse
+            .emit(&[
+                event(evdev::EventType::KEY, KeyCode::BTN_LEFT.code(), 1),
+                event(evdev::EventType::RELATIVE, RelativeAxisCode::REL_X.0, 100),
+            ])
+            .unwrap();
+        until("a screen moves", || {
+            shared.desk.lock().placements()[0].yaw > before.yaw + 1.0
+        });
+        mouse
+            .emit(&[event(evdev::EventType::KEY, KeyCode::BTN_LEFT.code(), 0)])
+            .unwrap();
+        let wait = Duration::from_secs(5);
+        assert_eq!(commands.recv_timeout(wait), Ok(Command::Moved));
+        press(KeyCode::KEY_M.code(), 1);
+        assert_eq!(commands.recv_timeout(wait), Ok(Command::Menu));
+
+        // Unplugged: nothing stays held.
+        drop(mouse);
+        until("the mouse is gone", || {
+            !shared.desk.lock().arranging()
+                && !shared
+                    .devices
+                    .lock()
+                    .mice
+                    .iter()
+                    .any(|n| n == "oriel test mouse")
+        });
+        shared.stop();
+        thread.join().unwrap();
+    }
+}
