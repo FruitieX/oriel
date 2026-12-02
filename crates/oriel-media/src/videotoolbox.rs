@@ -26,12 +26,12 @@ use objc2_core_video::{
     CVAttachmentMode, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress,
     CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetIOSurface,
     CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
-    CVPixelBufferUnlockBaseAddress, kCVImageBufferColorPrimaries_ITU_R_709_2,
-    kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunction_ITU_R_709_2,
-    kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-    kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
-    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    CVPixelBufferUnlockBaseAddress, kCVImageBufferCGColorSpaceKey,
+    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimariesKey,
+    kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferTransferFunctionKey,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelBufferHeightKey,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
+    kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 };
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTPixelTransferSession, VTSessionSetProperty,
@@ -70,8 +70,27 @@ unsafe impl Send for PixelBuffer {}
 unsafe impl Sync for PixelBuffer {}
 
 impl PixelBuffer {
-    /// Wrap a packed BGRA buffer.
+    /// Wrap a packed BGRA buffer. It is labelled BT.709, whatever it was:
+    /// VideoToolbox converts between the label and what the encoder is set
+    /// to, and from sRGB that darkens the midtones. Clients show the values
+    /// as they are, like those of the other hosts.
     pub fn new(buffer: CFRetained<CVPixelBuffer>) -> Self {
+        // SAFETY: the keys and values are CoreVideo's.
+        unsafe {
+            buffer.remove_attachment(kCVImageBufferCGColorSpaceKey);
+            for (key, value) in [
+                (
+                    kCVImageBufferColorPrimariesKey,
+                    kCVImageBufferColorPrimaries_ITU_R_709_2,
+                ),
+                (
+                    kCVImageBufferTransferFunctionKey,
+                    kCVImageBufferTransferFunction_ITU_R_709_2,
+                ),
+            ] {
+                buffer.set_attachment(key, value, CVAttachmentMode::ShouldPropagate);
+            }
+        }
         Self(buffer)
     }
 
@@ -105,21 +124,6 @@ impl PixelBuffer {
             )?;
             CFRetained::from_raw(NonNull::new(raw).context("no pixel buffer")?)
         };
-        // SAFETY: the keys and values are CoreVideo's.
-        unsafe {
-            for (key, value) in [
-                (
-                    kCVImageBufferColorPrimariesKey,
-                    kCVImageBufferColorPrimaries_ITU_R_709_2,
-                ),
-                (
-                    kCVImageBufferTransferFunctionKey,
-                    kCVImageBufferTransferFunction_ITU_R_709_2,
-                ),
-            ] {
-                buffer.set_attachment(key, value, CVAttachmentMode::ShouldPropagate);
-            }
-        }
         let pixels = Locked::new(&buffer, CVPixelBufferLockFlags(0))?;
         for (y, row) in data.chunks(stride).take(h).enumerate() {
             // SAFETY: the buffer is locked and has `h` rows of at least `w`
@@ -129,7 +133,7 @@ impl PixelBuffer {
             };
         }
         drop(pixels);
-        Ok(Self(buffer))
+        Ok(Self::new(buffer))
     }
 
     /// Copy the pixels to `out`; returns their stride.
@@ -678,6 +682,8 @@ impl Drop for Nv12Converter {
 
 #[cfg(test)]
 mod tests {
+    use objc2_core_video::kCVImageBufferTransferFunction_sRGB;
+
     use super::*;
     use crate::{ColorMatrix, Decoder, Encoder, EncoderInput, HwDevice};
 
@@ -710,6 +716,16 @@ mod tests {
             }
         }
         let buffer = PixelBuffer::from_bgra(&bgra, w as usize * 4, (w, h)).unwrap();
+        // As ScreenCaptureKit labels its frames.
+        // SAFETY: the key and value are CoreVideo's.
+        unsafe {
+            buffer.0.set_attachment(
+                kCVImageBufferTransferFunctionKey,
+                kCVImageBufferTransferFunction_sRGB,
+                CVAttachmentMode::ShouldPropagate,
+            );
+        }
+        let buffer = PixelBuffer::new(buffer.0);
         let mut back = Vec::new();
         let stride = buffer.read(&mut back).unwrap();
         assert_eq!(back[stride * 100..][..400], bgra[w as usize * 400..][..400]);
