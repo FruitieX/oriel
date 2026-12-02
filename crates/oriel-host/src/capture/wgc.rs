@@ -62,6 +62,8 @@ pub struct WgcCapturer {
     cursor: usize,
     new_shape: Option<CursorShape>,
     virtual_monitor: Option<std::sync::Arc<super::sudovda::VirtualMonitor>>,
+    /// The virtual monitor's `generation` this captures.
+    generation: u32,
 }
 
 impl WgcCapturer {
@@ -70,7 +72,10 @@ impl WgcCapturer {
     }
 
     pub fn open_virtual(monitor: std::sync::Arc<super::sudovda::VirtualMonitor>) -> Result<Self> {
-        Self::open_entry(virtual_output(&monitor)?, Some(monitor))
+        let generation = monitor.generation();
+        let mut capturer = Self::open_entry(virtual_output(&monitor)?, Some(monitor))?;
+        capturer.generation = generation;
+        Ok(capturer)
     }
 
     fn open_entry(
@@ -130,6 +135,7 @@ impl WgcCapturer {
             cursor: 0,
             new_shape: None,
             virtual_monitor,
+            generation: 0,
         })
     }
 }
@@ -168,6 +174,12 @@ impl Capturer for WgcCapturer {
 
     /// Frames arrive only when the screen changes; poll for one.
     fn next_frame(&mut self, timeout: Duration) -> Result<bool> {
+        // A removed monitor just stops sending frames.
+        if let Some(m) = &self.virtual_monitor
+            && m.generation() != self.generation
+        {
+            bail!("the virtual monitor was added again");
+        }
         let deadline = Instant::now() + timeout;
         let frame = loop {
             // No frame is an error (a null result) as well.

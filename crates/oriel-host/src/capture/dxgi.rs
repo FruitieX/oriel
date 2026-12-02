@@ -102,9 +102,12 @@ pub(super) fn select_output(display: Option<u32>) -> Result<OutputEntry> {
 
 /// The output a virtual monitor shows up as.
 pub(super) fn virtual_output(monitor: &super::sudovda::VirtualMonitor) -> Result<OutputEntry> {
+    let name = monitor
+        .device_name()
+        .context("the virtual monitor is gone")?;
     outputs()?
         .into_iter()
-        .find(|o| o.desc.DeviceName == monitor.device_name)
+        .find(|o| o.desc.DeviceName == name)
         .context("the virtual monitor is not attached to the desktop")
 }
 

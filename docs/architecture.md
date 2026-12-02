@@ -107,6 +107,9 @@ client gets it in the mode the first created it in. Sessions that create
 or resize it claim a mode (`sudovda::Claim`); the newest claim is in
 force, and when its session ends or leaves the display, the display goes
 back to the mode of the claim before. Capture reopens at the new size.
+Windows only offers the driver's own modes (all 16:9) and scaled versions of
+the one the monitor was added with, so for any other mode (1920×1200, say)
+the monitor is removed and added again.
 The driver drops all its monitors when not pinged within its watchdog
 timeout, so a thread pings it while any exist. The pipeline keeps the
 monitor across capture restarts (desktop switches) and resizes, and

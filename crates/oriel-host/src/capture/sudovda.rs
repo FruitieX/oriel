@@ -5,7 +5,10 @@
 //! default), so a thread pings it while monitors exist.
 
 use std::{
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -67,7 +70,7 @@ struct AddParams {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct AddOut {
     adapter: LUID,
     target_id: u32,
@@ -227,18 +230,74 @@ pub struct VirtualMonitor {
     driver: Arc<Driver>,
     /// The mode it is in. Not public: claims change it in place.
     mode: Mutex<VirtualMode>,
+    /// None when adding it again failed; `acquire` then retries.
+    attached: Mutex<Option<Attached>>,
+    generation: AtomicU32,
+}
+
+/// The monitor as Windows knows it; changes when it is added again.
+#[derive(Clone, Copy)]
+struct Attached {
+    out: AddOut,
     /// GDI name, e.g. `\\.\DISPLAY5`.
-    pub device_name: [u16; 32],
+    device_name: [u16; 32],
+}
+
+impl VirtualMonitor {
+    pub fn device_name(&self) -> Option<[u16; 32]> {
+        self.attached.lock().map(|a| a.device_name)
+    }
+
+    /// Changes whenever the monitor is removed and added again, which ends
+    /// captures of it (Windows Graphics Capture does not say so).
+    pub fn generation(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Put the monitor in `mode`. Windows only accepts the driver's own
+    /// modes (16:9) and those derived from the mode the monitor was added
+    /// with, so for any other the monitor is added again.
+    fn resize(&self, mode: VirtualMode) -> Result<()> {
+        let mut attached = self.attached.lock();
+        if let Some(a) = *attached {
+            if apply_mode(&a.device_name, mode) {
+                *self.mode.lock() = mode;
+                return Ok(());
+            }
+            tracing::info!(?mode, "adding the virtual monitor again for this mode");
+        }
+        self.generation.fetch_add(1, Ordering::Release);
+        let old = attached.take();
+        // Already gone when adding it failed before.
+        if let Err(e) = remove(&self.driver) {
+            tracing::debug!("{e:#}");
+        }
+        // Windows detaches it a moment later; until then the new one could
+        // be mistaken for it.
+        if let Some(old) = old {
+            for _ in 0..40 {
+                if gdi_name(&old.out).is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        *attached = Some(add(&self.driver, mode)?);
+        *self.mode.lock() = mode;
+        Ok(())
+    }
+}
+
+fn remove(driver: &Driver) -> Result<()> {
+    driver
+        .ioctl::<_, ()>(IOCTL_REMOVE, Some(&MONITOR), None)
+        .context("remove the virtual monitor")
 }
 
 impl Drop for VirtualMonitor {
     fn drop(&mut self) {
-        let params = MONITOR;
-        if let Err(e) = self
-            .driver
-            .ioctl::<_, ()>(IOCTL_REMOVE, Some(&params), None)
-        {
-            tracing::warn!("cannot remove the virtual monitor: {e:#}");
+        if let Err(e) = remove(&self.driver) {
+            tracing::warn!("{e:#}");
         } else {
             tracing::info!("removed the virtual monitor");
         }
@@ -273,8 +332,8 @@ impl State {
         };
         if *monitor.mode.lock() != mode {
             tracing::info!(?mode, "resizing the virtual monitor");
-            if apply_mode(&monitor.device_name, mode) {
-                *monitor.mode.lock() = mode;
+            if let Err(e) = monitor.resize(mode) {
+                tracing::warn!(?mode, "cannot resize the virtual monitor: {e:#}");
             }
         }
     }
@@ -328,6 +387,9 @@ pub fn claim(mode: VirtualMode, resize: bool) -> Option<Claim> {
 pub fn acquire(mode: VirtualMode) -> Result<Arc<VirtualMonitor>> {
     let mut state = STATE.lock();
     if let Some(m) = state.monitor() {
+        if m.device_name().is_none() {
+            m.resize(state.claims.last().map_or(mode, |&(_, m)| m))?;
+        }
         let actual = *m.mode.lock();
         if actual != mode {
             tracing::info!(
@@ -340,6 +402,19 @@ pub fn acquire(mode: VirtualMode) -> Result<Arc<VirtualMonitor>> {
     }
     let mode = state.claims.last().map_or(mode, |&(_, m)| m);
     let driver = driver()?;
+    let attached = add(&driver, mode)?;
+    let monitor = Arc::new(VirtualMonitor {
+        driver,
+        mode: Mutex::new(mode),
+        attached: Mutex::new(Some(attached)),
+        generation: AtomicU32::new(0),
+    });
+    state.monitor = Some(Arc::downgrade(&monitor));
+    Ok(monitor)
+}
+
+/// Add the monitor and wait for Windows to attach it.
+fn add(driver: &Driver, mode: VirtualMode) -> Result<Attached> {
     let mut params = AddParams {
         width: mode.width,
         height: mode.height,
@@ -363,19 +438,14 @@ pub fn acquire(mode: VirtualMode) -> Result<Arc<VirtualMonitor>> {
             break;
         }
     }
-    let monitor = Arc::new(VirtualMonitor {
-        driver,
-        mode: Mutex::new(mode),
-        device_name: device_name.context("the virtual monitor did not appear")?,
-    });
-    apply_mode(&monitor.device_name, mode);
+    let device_name = device_name.context("the virtual monitor did not appear")?;
+    apply_mode(&device_name, mode);
     tracing::info!(
         ?mode,
-        name = %String::from_utf16_lossy(&monitor.device_name).trim_end_matches('\0'),
+        name = %String::from_utf16_lossy(&device_name).trim_end_matches('\0'),
         "created a virtual monitor"
     );
-    state.monitor = Some(Arc::downgrade(&monitor));
-    Ok(monitor)
+    Ok(Attached { out, device_name })
 }
 
 /// The GDI device name of the monitor the driver reported.
