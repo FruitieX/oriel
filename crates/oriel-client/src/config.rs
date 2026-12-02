@@ -47,6 +47,8 @@ pub struct ClientConfig {
     pub mouse: String,
     /// Multiplier for horizontal and vertical scroll input.
     pub scroll_speed: f32,
+    /// Scroll the other way round.
+    pub invert_scroll: bool,
     pub audio: bool,
     /// Opus bitrate of the host's sound, in kbit/s.
     pub audio_kbps: u32,
@@ -109,6 +111,7 @@ pub struct HostPrefs {
     pub max_fps: Option<u32>,
     pub mouse: Option<String>,
     pub scroll_speed: Option<f32>,
+    pub invert_scroll: Option<bool>,
     pub gamepads: Option<bool>,
     pub audio: Option<bool>,
     pub audio_kbps: Option<u32>,
@@ -151,6 +154,8 @@ pub struct Effective {
     pub mouse: String,
     /// Multiplier for horizontal and vertical scroll input.
     pub scroll_speed: f32,
+    /// Scroll the other way round.
+    pub invert_scroll: bool,
     pub gamepads: bool,
     pub audio: bool,
     pub audio_kbps: u32,
@@ -361,6 +366,7 @@ impl Default for ClientConfig {
             capture: "duplication".into(),
             mouse: "auto".into(),
             scroll_speed: 1.0,
+            invert_scroll: false,
             audio: true,
             // Transparent for music; Opus allows 6–510.
             audio_kbps: 128,
@@ -417,6 +423,7 @@ impl ClientConfig {
                     1.0
                 }
             },
+            invert_scroll: h.invert_scroll.unwrap_or(self.invert_scroll),
             gamepads: h.gamepads.unwrap_or(self.gamepads),
             audio: h.audio.unwrap_or(self.audio),
             audio_kbps: h.audio_kbps.unwrap_or(self.audio_kbps),
@@ -599,6 +606,17 @@ mod tests {
             c.host_mut("pc").scroll_speed = Some(stored);
             assert_eq!(c.effective(Some("pc")).scroll_speed, expected);
         }
+    }
+
+    #[test]
+    fn invert_scroll_defaults_and_overrides() {
+        let mut c: ClientConfig = toml::from_str("").unwrap();
+        assert!(!c.effective(Some("pc")).invert_scroll);
+        c.invert_scroll = true;
+        c.host_mut("pc").invert_scroll = Some(false);
+        let c: ClientConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert!(!c.effective(Some("pc")).invert_scroll);
+        assert!(c.effective(Some("other")).invert_scroll);
     }
 
     #[test]

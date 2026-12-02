@@ -1059,7 +1059,10 @@ impl Viewer {
         if !self.forwarding() || (!self.relative() && self.over_ui()) {
             return;
         }
-        let speed = f64::from(self.in_force.scroll_speed);
+        let mut speed = f64::from(self.in_force.scroll_speed);
+        if self.in_force.invert_scroll {
+            speed = -speed;
+        }
         let (x, y) = match delta {
             MouseScrollDelta::LineDelta(x, y) => (f64::from(x) * 120.0, f64::from(y) * 120.0),
             // Roughly 50 px per wheel notch.

@@ -184,6 +184,15 @@ impl Panel {
             );
             rows.toggle(
                 ui,
+                "Invert scrolling",
+                "Scroll the other way round",
+                "Reverses the mouse wheel, touchpad and touch scrolling sent to the host",
+                |c| c.invert_scroll,
+                |c, v| c.invert_scroll = v,
+                |h| &mut h.invert_scroll,
+            );
+            rows.toggle(
+                ui,
                 "Gamepads",
                 "Forward controllers",
                 "Controllers appear on the host as Xbox pads while this window has focus",
