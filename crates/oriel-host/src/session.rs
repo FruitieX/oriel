@@ -78,12 +78,18 @@ pub async fn run(
         })
         .await?;
     }
-    // Windows has switched the monitors off: go straight to a virtual
-    // display rather than waiting for a picture that does not come (see
-    // `Event::NoPicture`).
+    // Windows has switched the monitors off, or a Mac's lid is closed with
+    // no other display: go straight to a virtual display rather than
+    // waiting for a picture that does not come (see `Event::NoPicture`).
     #[cfg(windows)]
+    let displays_off = crate::win::displays_off();
+    #[cfg(target_os = "macos")]
+    let displays_off = options.source == crate::capture::SourceKind::Auto
+        && crate::mac::lid_closed()
+        && crate::mac::displays().is_empty();
+    #[cfg(any(windows, target_os = "macos"))]
     if virtual_mode.is_none()
-        && crate::win::displays_off()
+        && displays_off
         && crate::capture::virtual_display_available(options.source)
     {
         auto_virtual = true;
@@ -96,9 +102,13 @@ pub async fn run(
         tracing::info!(?mode, "the displays are off; using a virtual display");
         virtual_mode = Some(mode);
         ctl.send(&HostMsg::Notice {
-            text: "This computer's monitors are switched off, so it streams an extra \
-                   display instead"
-                .into(),
+            text: if cfg!(windows) {
+                "This computer's monitors are switched off, so it streams an extra display \
+                 instead"
+            } else {
+                "This Mac's lid is closed, so it streams an extra display instead"
+            }
+            .into(),
         })
         .await?;
     }

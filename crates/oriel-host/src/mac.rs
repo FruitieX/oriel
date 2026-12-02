@@ -1,6 +1,14 @@
 //! macOS: permissions, keeping the displays on, and what displays there are.
 
-use std::ffi::c_void;
+use std::{
+    ffi::c_void,
+    ptr::{self, NonNull},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use objc2_core_foundation::{
@@ -8,8 +16,8 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyAllDisplayModes, CGDisplayCopyDisplayMode,
-    CGDisplayIsBuiltin, CGDisplayMode, CGError, CGGetActiveDisplayList, CGMainDisplayID,
-    CGPreflightPostEventAccess, CGRequestPostEventAccess,
+    CGDisplayIsAsleep, CGDisplayIsBuiltin, CGDisplayMode, CGError, CGGetActiveDisplayList,
+    CGMainDisplayID, CGPreflightPostEventAccess, CGRequestPostEventAccess,
     kCGDisplayShowDuplicateLowResolutionModes,
 };
 use oriel_proto::DisplayInfo;
@@ -114,7 +122,10 @@ unsafe extern "C" {
 }
 
 /// Keeps the displays on, and the Mac awake, while it lives.
-pub struct KeepAwake(Vec<u32>);
+pub struct KeepAwake {
+    assertions: Vec<u32>,
+    stop: Arc<AtomicBool>,
+}
 
 /// Switch the displays on, as a key press would.
 pub fn wake_displays() {
@@ -147,19 +158,44 @@ pub fn keep_awake() -> KeepAwake {
             held.then_some(id)
         })
         .collect();
-    KeepAwake(ids)
+    // With the lid closed macOS still switches every display off now and
+    // then ("DarkWake"), the extra one too, and stays so until there is user
+    // activity: declare some when that happens.
+    let stop = Arc::new(AtomicBool::new(false));
+    let watch = stop.clone();
+    let _ = std::thread::Builder::new()
+        .name("oriel-keep-awake".into())
+        .spawn(move || {
+            let mut woken: Option<Instant> = None;
+            while !watch.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                let dark = displays().into_iter().all(|id| CGDisplayIsAsleep(id));
+                if dark && woken.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                    tracing::info!("the displays are off; waking them");
+                    wake_displays();
+                    woken = Some(Instant::now());
+                }
+            }
+        });
+    KeepAwake {
+        assertions: ids,
+        stop,
+    }
 }
 
 impl Drop for KeepAwake {
     fn drop(&mut self) {
-        for &id in &self.0 {
+        self.stop.store(true, Ordering::Relaxed);
+        for &id in &self.assertions {
             // SAFETY: created in `keep_awake`.
             unsafe { IOPMAssertionRelease(id) };
         }
     }
 }
 
-/// The displays in use, the main one first.
+/// The displays in use, the main one first. Not the built-in one while the
+/// lid is closed: macOS may still list it (and draw to it) for a moment
+/// after waking, then switches it off again for want of an external display.
 pub fn displays() -> Vec<CGDirectDisplayID> {
     let mut ids = [0; 32];
     let mut count = 0;
@@ -168,7 +204,47 @@ pub fn displays() -> Vec<CGDirectDisplayID> {
     if result != CGError::Success {
         return Vec::new();
     }
-    ids[..count as usize].to_vec()
+    let lid_closed = lid_closed();
+    ids[..count as usize]
+        .iter()
+        .copied()
+        .filter(|&id| !(lid_closed && CGDisplayIsBuiltin(id)))
+        .collect()
+}
+
+/// Whether the lid of this Mac is closed (false for one without a lid).
+/// Looked up at most four times a second: mouse moves ask too.
+pub fn lid_closed() -> bool {
+    static CACHED: parking_lot::Mutex<Option<(Instant, bool)>> = parking_lot::Mutex::new(None);
+    let mut cached = CACHED.lock();
+    match *cached {
+        Some((at, closed)) if at.elapsed() < Duration::from_millis(250) => closed,
+        _ => {
+            let closed = read_lid_closed();
+            *cached = Some((Instant::now(), closed));
+            closed
+        }
+    }
+}
+
+fn read_lid_closed() -> bool {
+    let key = CFString::from_static_str("AppleClamshellState");
+    // SAFETY: the service is released again, and the property is a
+    // retained CF object or null.
+    unsafe {
+        let service =
+            IOServiceGetMatchingService(0, IOServiceMatching(c"IOPMrootDomain".as_ptr().cast()));
+        if service == 0 {
+            return false;
+        }
+        let value = IORegistryEntryCreateCFProperty(service, &key, ptr::null(), 0);
+        IOObjectRelease(service);
+        let Some(value) = NonNull::new(value) else {
+            return false;
+        };
+        let value = CFRetained::<CFType>::from_raw(value);
+        value.downcast_ref::<CFBoolean>().is_some_and(|b| b.value())
+    }
 }
 
 /// Where the displays are on the desktop, in points.
@@ -276,6 +352,12 @@ pub fn iso_keyboard() -> bool {
 unsafe extern "C" {
     fn IOServiceMatching(name: *const std::ffi::c_char) -> *mut c_void;
     fn IOServiceGetMatchingService(port: u32, matching: *mut c_void) -> u32;
+    fn IORegistryEntryCreateCFProperty(
+        entry: u32,
+        key: &CFString,
+        allocator: *const c_void,
+        options: u32,
+    ) -> *mut CFType;
     fn IOServiceOpen(service: u32, task: u32, kind: u32, connection: *mut u32) -> i32;
     fn IOServiceClose(connection: u32) -> i32;
     fn IOObjectRelease(object: u32) -> i32;
