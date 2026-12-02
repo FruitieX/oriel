@@ -468,7 +468,7 @@ impl Pipeline {
                     if !reported && started.elapsed() >= Duration::from_millis(1500) {
                         reported = true;
                         self.send(Event::Notice(format!("Capture unavailable: {e:#}")))?;
-                        if matches!(self.config.target, capture::Target::Display(_)) {
+                        if self.needs_picture() {
                             self.send(Event::NoPicture)?;
                         }
                     }
@@ -494,6 +494,13 @@ impl Pipeline {
                 }
             }
         }
+    }
+
+    /// Whether the session is to show something else if this display shows
+    /// nothing: the only one it has to show.
+    fn needs_picture(&self) -> bool {
+        self.config.surface == oriel_proto::MAIN_SURFACE
+            && matches!(self.config.target, capture::Target::Display(_))
     }
 
     fn rtt(&self) -> Duration {
@@ -783,7 +790,7 @@ impl Pipeline {
             if !has_frame
                 && !no_picture_reported
                 && opened.elapsed() >= NO_PICTURE_AFTER
-                && matches!(self.config.target, capture::Target::Display(_))
+                && self.needs_picture()
             {
                 no_picture_reported = true;
                 tracing::info!("the captured display shows nothing");

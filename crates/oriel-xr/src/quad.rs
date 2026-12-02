@@ -20,6 +20,8 @@ pub struct Picture {
     textures: Vec<wgpu::Texture>,
     pub size: (u32, u32),
     mips: u32,
+    /// Asked for with smaller versions.
+    smooth: bool,
     /// Something was drawn.
     ready: bool,
 }
@@ -28,7 +30,7 @@ impl Picture {
     /// With `smooth`, smaller versions are kept too, which screens seen
     /// smaller than their size need not to flicker.
     pub fn new(xr: &Xr, size: (u32, u32), smooth: bool) -> Result<Self> {
-        let mips = if smooth {
+        let mut mips = if smooth {
             // Down to an eighth.
             (size.0.min(size.1).max(1).ilog2() + 1).min(4)
         } else {
@@ -38,19 +40,29 @@ impl Picture {
             wgpu::TextureFormat::Bgra8UnormSrgb => vk::Format::B8G8R8A8_SRGB,
             _ => vk::Format::R8G8B8A8_SRGB,
         };
-        let swapchain = xr.session.create_swapchain(&xr::SwapchainCreateInfo {
-            create_flags: xr::SwapchainCreateFlags::EMPTY,
-            usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
-                | xr::SwapchainUsageFlags::SAMPLED
-                | xr::SwapchainUsageFlags::TRANSFER_SRC,
-            format: raw_format.as_raw() as u32,
-            sample_count: 1,
-            width: size.0,
-            height: size.1,
-            face_count: 1,
-            array_size: 1,
-            mip_count: mips,
-        })?;
+        let create = |mips| {
+            xr.session.create_swapchain(&xr::SwapchainCreateInfo {
+                create_flags: xr::SwapchainCreateFlags::EMPTY,
+                usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+                    | xr::SwapchainUsageFlags::SAMPLED
+                    | xr::SwapchainUsageFlags::TRANSFER_SRC,
+                format: raw_format.as_raw() as u32,
+                sample_count: 1,
+                width: size.0,
+                height: size.1,
+                face_count: 1,
+                array_size: 1,
+                mip_count: mips,
+            })
+        };
+        let swapchain = match create(mips) {
+            Err(e) if mips > 1 => {
+                tracing::warn!("the VR runtime takes no smaller versions of pictures: {e}");
+                mips = 1;
+                create(mips)?
+            }
+            result => result?,
+        };
         let extent = wgpu::Extent3d {
             width: size.0,
             height: size.1,
@@ -109,12 +121,13 @@ impl Picture {
             textures,
             size,
             mips,
+            smooth,
             ready: false,
         })
     }
 
     pub fn smooth(&self) -> bool {
-        self.mips > 1
+        self.smooth
     }
 
     /// Draw a new picture. `draw` gets the view to draw to and an encoder,

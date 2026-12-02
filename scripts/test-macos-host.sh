@@ -80,6 +80,12 @@ for codec in ${CODECS:-hevc h264 pyrowave}; do
   fi
   tail -n 4 "$out/$codec.log"
 done
+echo "=== three displays, two of them virtual"
+if ! ORIEL_DEBUG_SURFACES=3 "$bin" connect mac --codec hevc --headless "${SECONDS_EACH:-6}" > "$out/displays.log" 2>&1; then
+  echo "FAILED"
+  failed=1
+fi
+grep -E "^(surface|removing|host:)" "$out/displays.log" || true
 "$bin" connect mac --codec hevc --screenshot "$out/client.png" --screenshot-after 3 > "$out/window.log" 2>&1 ||
   echo "no screenshot (see window.log)"
 exit "$failed"
