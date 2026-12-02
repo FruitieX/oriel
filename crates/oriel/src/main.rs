@@ -756,6 +756,21 @@ impl oriel_client::launcher::HostControl for LocalHost {
     fn stop_pairing(&mut self) {
         self.control.stop_pairing();
     }
+
+    #[cfg(target_os = "macos")]
+    fn missing_permissions(&self) -> Vec<oriel_client::launcher::MissingPermission> {
+        if self.options.source == oriel_host::SourceKind::TestPattern {
+            return Vec::new();
+        }
+        oriel_host::mac::missing_permissions()
+            .into_iter()
+            .map(|p| oriel_client::launcher::MissingPermission {
+                name: p.name(),
+                purpose: p.purpose(),
+                settings_url: p.settings_url(),
+            })
+            .collect()
+    }
 }
 
 /// Hosting by the installed Windows service, seen from the app. Starting,

@@ -20,17 +20,78 @@ pub fn init_process() {
     CGMainDisplayID();
 }
 
-/// What the user still has to allow before a session works fully, asking for
-/// it as macOS does. Without either, sharing starts but shows or does
-/// nothing.
-pub fn missing_permissions() -> Option<String> {
+/// What macOS only lets an app do once the user allowed it in System Settings.
+/// Without these, sharing starts but shows or does nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Permission {
+    Screen,
+    Control,
+}
+
+impl Permission {
+    /// Its name in System Settings.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Screen => "Screen & System Audio Recording",
+            Self::Control => "Accessibility",
+        }
+    }
+
+    pub fn purpose(self) -> &'static str {
+        match self {
+            Self::Screen => "to show the screen",
+            Self::Control => "to use the mouse and keyboard",
+        }
+    }
+
+    /// Opens its list in System Settings.
+    pub fn settings_url(self) -> &'static str {
+        match self {
+            Self::Screen => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            }
+            Self::Control => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+        }
+    }
+}
+
+/// The permissions this process does not have.
+pub fn missing_permissions() -> Vec<Permission> {
     let mut missing = Vec::new();
-    if !oriel_sck::permitted() && !oriel_sck::request_permission() {
-        missing.push("Screen & System Audio Recording (to show the screen)");
+    if !oriel_sck::permitted() {
+        missing.push(Permission::Screen);
     }
-    if !CGPreflightPostEventAccess() && !CGRequestPostEventAccess() {
-        missing.push("Accessibility (to use the mouse and keyboard)");
+    if !CGPreflightPostEventAccess() {
+        missing.push(Permission::Control);
     }
+    missing
+}
+
+/// Ask for the missing permissions. macOS shows each prompt once; after that
+/// this only lists the app in System Settings.
+pub fn request_permissions() {
+    for permission in missing_permissions() {
+        tracing::warn!(
+            "macOS does not let oriel be used remotely yet: allow it under System Settings → \
+             Privacy & Security → {} ({}), then start it again",
+            permission.name(),
+            permission.purpose()
+        );
+        match permission {
+            Permission::Screen => oriel_sck::request_permission(),
+            Permission::Control => CGRequestPostEventAccess(),
+        };
+    }
+}
+
+/// What to tell a client whose session will not fully work.
+pub fn missing_permissions_notice() -> Option<String> {
+    let missing: Vec<String> = missing_permissions()
+        .iter()
+        .map(|p| format!("{} ({})", p.name(), p.purpose()))
+        .collect();
     (!missing.is_empty()).then(|| {
         format!(
             "This Mac does not let oriel be used remotely yet. On the Mac, allow oriel under \

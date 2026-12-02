@@ -283,6 +283,12 @@ pub async fn run(paths: Paths, options: HostOptions) -> Result<()> {
 /// Run the host, observable and controllable through `control`.
 pub async fn run_with(paths: Paths, options: HostOptions, control: HostControl) -> Result<()> {
     crate::init_process();
+    // Now, while someone is at the Mac, rather than when a client connects.
+    // On its own thread, in case macOS waits for the answer.
+    #[cfg(target_os = "macos")]
+    if options.source == crate::capture::SourceKind::Auto {
+        std::thread::spawn(crate::mac::request_permissions);
+    }
     let identity = Identity::load_or_create(&paths.config_dir)?;
     // A restarting host may still hold the port for a moment.
     let mut attempt = 0;
