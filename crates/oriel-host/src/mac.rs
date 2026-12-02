@@ -116,20 +116,26 @@ unsafe extern "C" {
 /// Keeps the displays on while it lives.
 pub struct KeepAwake(Option<u32>);
 
+/// Switch the displays on, as a key press would.
+pub fn wake_displays() {
+    const ACTIVE_LOCAL: u32 = 0;
+    let name = CFString::from_static_str("oriel: remote session");
+    let mut activity = 0;
+    // SAFETY: a plain call with valid arguments. The activity runs out by
+    // itself.
+    unsafe { IOPMAssertionDeclareUserActivity(&name, ACTIVE_LOCAL, &mut activity) };
+}
+
 /// Switch the displays on, and keep them on: macOS draws nothing while they
 /// sleep.
 pub fn keep_awake() -> KeepAwake {
     const LEVEL_ON: u32 = 255;
-    const ACTIVE_LOCAL: u32 = 0;
+    wake_displays();
     let name = CFString::from_static_str("oriel: remote session");
     let kind = CFString::from_static_str("PreventUserIdleDisplaySleep");
-    let (mut id, mut activity) = (0, 0);
-    // SAFETY: plain calls with valid arguments. The activity runs out by
-    // itself.
-    let held = unsafe {
-        IOPMAssertionDeclareUserActivity(&name, ACTIVE_LOCAL, &mut activity);
-        IOPMAssertionCreateWithName(&kind, LEVEL_ON, &name, &mut id) == 0
-    };
+    let mut id = 0;
+    // SAFETY: a plain call with valid arguments.
+    let held = unsafe { IOPMAssertionCreateWithName(&kind, LEVEL_ON, &name, &mut id) == 0 };
     KeepAwake(held.then_some(id))
 }
 

@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 out=$(mkdir -p "${1:-dist/macos-test}" && cd "${1:-dist/macos-test}" && pwd)
 bin=$(pwd)/target/${PROFILE:-release}/oriel
 port=48611
-export RUST_LOG=${RUST_LOG:-info,oriel_host=debug,oriel_media=debug,oriel_audio=debug} NO_COLOR=1
+export ORIEL_LOG=${ORIEL_LOG:-info,oriel_host=debug,oriel_media=debug,oriel_audio=debug} NO_COLOR=1
 
 # A window in known colours with something moving in it, and a tone.
 cat > "$out/scene.swift" <<'SWIFT'
