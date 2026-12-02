@@ -22,7 +22,17 @@ Read [docs/architecture.md](docs/architecture.md) first.
   libraries and everything they load from the Nix store are copied into
   `Contents/Frameworks` (73 of them; two packages share library names,
   those get their package's name as a prefix) and relinked to `@rpath`,
-  and everything is signed ad hoc. License texts go to
+  and everything is signed ad hoc, or with the keychain identity named by
+  `ORIEL_CODESIGN_IDENTITY` (by default one named "oriel local signing",
+  if the keychain has it). macOS ties an ad-hoc build's Screen Recording
+  and Accessibility permissions to its hash, so each install loses them
+  (and drops out of System Settings' lists); with a fixed identity they
+  stay. To make that one, self-signed: `openssl req -x509 -newkey
+  rsa:2048 -nodes -days 3650` with `extendedKeyUsage =
+  critical,codeSigning`, then `security import` the PKCS#12 into the
+  login keychain with `-T /usr/bin/codesign` (no trust setting needed). Resetting an ad-hoc
+  build's permissions takes `tccutil reset PostEvent org.fruitiex.oriel`
+  besides `Accessibility` and `ScreenCapture`. License texts go to
   `Contents/Resources/licenses` (`scripts/third-party-notices.sh`, which
   runs on Linux too). Not notarized: another Mac needs right-click →
   Open the first time. The bundle id `org.fruitiex.oriel` matches the
