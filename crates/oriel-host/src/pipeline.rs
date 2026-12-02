@@ -927,13 +927,16 @@ impl Pipeline {
                     cap.dmabuf()
                         .and_then(|buf| enc.encode(EncoderInput::Dmabuf(buf), force_key))
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    cap.pixel_buffer()
+                        .and_then(|buf| enc.encode(EncoderInput::PixelBuffer(buf), force_key))
+                }
                 // The phone's screen share encodes itself.
                 #[cfg(target_os = "android")]
                 {
                     enc.encode(EncoderInput::Prepared, force_key)
                 }
-                #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
-                unreachable!("no encoder takes GPU input here")
             };
             match result {
                 Ok(Some(out)) => {

@@ -106,6 +106,16 @@ pub async fn run(
     // timer, and the input injector switches them on if they are off.
     #[cfg(windows)]
     let _keep_awake = crate::win::keep_awake();
+    #[cfg(target_os = "macos")]
+    let _keep_awake =
+        (options.source == crate::capture::SourceKind::Auto).then(crate::mac::keep_awake);
+    #[cfg(target_os = "macos")]
+    if options.source == crate::capture::SourceKind::Auto
+        && let Some(text) = crate::mac::missing_permissions()
+    {
+        tracing::warn!("{text}");
+        ctl.send(&HostMsg::Notice { text }).await?;
+    }
     let shared = Arc::new(Shared::default());
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
     let (ev_tx, mut ev_rx) = tmpsc::unbounded_channel();
@@ -680,7 +690,7 @@ fn start_audio(
     use crate::capture::SourceKind;
     let source = match source {
         SourceKind::TestPattern => oriel_audio::CaptureSource::TestTone,
-        SourceKind::Auto if cfg!(any(windows, target_os = "linux")) => {
+        SourceKind::Auto if cfg!(not(target_os = "android")) => {
             oriel_audio::CaptureSource::SystemOutput(device)
         }
         SourceKind::Auto => {

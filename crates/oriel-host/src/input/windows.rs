@@ -23,7 +23,7 @@ use windows::Win32::UI::{
     },
 };
 
-use super::Injector;
+use super::{Injector, repeat::Repeat};
 use crate::capture::Geometry;
 
 const XBUTTON1: i32 = 1;
@@ -32,17 +32,9 @@ const XBUTTON2: i32 = 2;
 pub struct SendInputInjector {
     keys: HashSet<u16>,
     buttons: HashSet<MouseButton>,
-    /// Injected keys do not auto-repeat as a keyboard's do: the key held
-    /// last, when it next repeats, and how often.
-    repeat: Option<(u16, Instant, Duration)>,
-    /// When the client last said which keys it holds; clients that never
-    /// do (older ones) get repeats without the check.
-    held_at: Option<Instant>,
+    /// Injected keys do not auto-repeat as a keyboard's do.
+    repeat: Repeat,
 }
-
-/// Repeats pause when the client has not confirmed its held keys for this
-/// long, and resume when it does.
-const HELD_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// The repeat delay and interval set in Windows' keyboard settings.
 fn repeat_timing() -> (Duration, Duration) {
@@ -74,8 +66,7 @@ impl SendInputInjector {
         let injector = Self {
             keys: HashSet::new(),
             buttons: HashSet::new(),
-            repeat: None,
-            held_at: None,
+            repeat: Repeat::default(),
         };
         injector.wake_displays();
         injector
@@ -177,19 +168,10 @@ impl SendInputInjector {
         };
         if down {
             self.keys.insert(usage);
-            if self.held_at.is_some() {
-                self.held_at = Some(Instant::now());
-            }
-            // Modifiers (left/right Ctrl, Shift, Alt, GUI) do not repeat.
-            if !(0xE0..=0xE7).contains(&usage) && self.repeat.is_none_or(|(u, ..)| u != usage) {
-                let (delay, interval) = repeat_timing();
-                self.repeat = Some((usage, Instant::now() + delay, interval));
-            }
+            self.repeat.down(usage, Instant::now(), repeat_timing);
         } else {
             self.keys.remove(&usage);
-            if self.repeat.is_some_and(|(u, ..)| u == usage) {
-                self.repeat = None;
-            }
+            self.repeat.up(usage);
         }
         self.send(&[INPUT {
             r#type: INPUT_KEYBOARD,
@@ -236,33 +218,16 @@ impl SendInputInjector {
 
 impl Injector for SendInputInjector {
     fn next_tick(&self) -> Option<Instant> {
-        self.repeat.map(|(_, at, _)| at)
+        self.repeat.next()
     }
 
     fn tick(&mut self) {
-        let Some((usage, at, interval)) = self.repeat else {
+        let Some(usage) = self.repeat.due(Instant::now()) else {
             return;
         };
-        if Instant::now() < at {
-            return;
-        }
-        // Keep to the schedule, unless far behind it.
-        let now = Instant::now();
-        let next = if at + interval > now {
-            at + interval
-        } else {
-            now + interval
-        };
-        self.repeat = Some((usage, next, interval));
-        if self
-            .held_at
-            .is_some_and(|held| now.duration_since(held) > HELD_TIMEOUT)
-        {
-            return; // the client went quiet: wait for it
-        }
         if let Err(e) = self.key(usage, true) {
             tracing::debug!("key repeat failed: {e:#}");
-            self.repeat = None;
+            self.repeat.stop();
         }
     }
 
@@ -312,11 +277,7 @@ impl Injector for SendInputInjector {
             }
             InputEvent::Text { text } => self.text(&text),
             InputEvent::KeysHeld { usages } => {
-                self.held_at = Some(Instant::now());
-                // A release lost on the way (or never sent) ends the repeat.
-                if self.repeat.is_some_and(|(u, ..)| !usages.contains(&u)) {
-                    self.repeat = None;
-                }
+                self.repeat.held(&usages, Instant::now());
                 Ok(())
             }
             InputEvent::SecureAttention => {

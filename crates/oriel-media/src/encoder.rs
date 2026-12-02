@@ -26,6 +26,9 @@ pub enum HwDevice {
     /// Frames are DMA-BUFs in one of [`crate::dmabuf_modifiers`]' layouts.
     #[cfg(target_os = "linux")]
     Dmabuf,
+    /// Frames are CoreVideo pixel buffers.
+    #[cfg(target_os = "macos")]
+    CoreVideo,
 }
 
 unsafe impl Send for HwDevice {}
@@ -59,6 +62,9 @@ pub enum EncoderInput<'a> {
     /// Zero-copy input: a captured frame in GPU memory.
     #[cfg(target_os = "linux")]
     Dmabuf(&'a crate::CapturedDmabuf),
+    /// Zero-copy input: a captured frame.
+    #[cfg(target_os = "macos")]
+    PixelBuffer(&'a crate::PixelBuffer),
 }
 
 #[derive(Debug)]
@@ -208,6 +214,10 @@ impl FfEncoder {
         let mut errors = Vec::new();
         for (name, kind) in candidates(config.codec) {
             if config.encoder.as_deref().is_some_and(|only| only != name) {
+                continue;
+            }
+            // See `videotoolbox`: FFmpeg's is only in the list for its name.
+            if kind == Kind::VideoToolbox {
                 continue;
             }
             if config.software && !matches!(kind, Kind::X264 | Kind::X265 | Kind::SvtAv1) {
@@ -391,10 +401,7 @@ impl FfEncoder {
                 opts.set("rc_mode", "CBR");
                 opts.set("async_depth", 1);
             }
-            Kind::VideoToolbox => {
-                opts.set("realtime", 1);
-                opts.set("prio_speed", 1);
-            }
+            Kind::VideoToolbox => {}
             Kind::X264 => {
                 opts.set("preset", "ultrafast");
                 opts.set("tune", "zerolatency");
@@ -564,7 +571,7 @@ impl FfEncoder {
                 (InputPath::Dmabuf(converter), EncoderInput::Dmabuf(buf)) => {
                     converter.convert(buf, pts)?
                 }
-                #[cfg(any(windows, target_os = "linux"))]
+                #[cfg(not(target_os = "android"))]
                 _ => bail!("encoder {} got the wrong kind of input", self.name),
             };
             let _ = (w, h);
@@ -773,6 +780,8 @@ pub struct Encoder(EncoderInner);
 enum EncoderInner {
     Ff(FfEncoder),
     Pyro(crate::pyrowave::PyroEncoder),
+    #[cfg(target_os = "macos")]
+    Vt(crate::videotoolbox::VtEncoder),
 }
 
 impl Encoder {
@@ -826,6 +835,23 @@ impl Encoder {
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            if matches!(config.device, HwDevice::CoreVideo) {
+                let enc = crate::pyrowave::PyroEncoder::new_pixel_buffers(
+                    config.width,
+                    config.height,
+                    config.fps,
+                    config.bitrate_kbps,
+                )?;
+                tracing::info!(
+                    width = config.width,
+                    height = config.height,
+                    kbps = config.bitrate_kbps,
+                    zero_copy = true,
+                    "opened PyroWave encoder"
+                );
+                return Ok(Self(EncoderInner::Pyro(enc)));
+            }
             let enc = crate::pyrowave::PyroEncoder::new(
                 config.width,
                 config.height,
@@ -840,6 +866,16 @@ impl Encoder {
             );
             return Ok(Self(EncoderInner::Pyro(enc)));
         }
+        #[cfg(target_os = "macos")]
+        if let Some(name) = crate::videotoolbox::VtEncoder::name_for(config.codec)
+            && !config.software
+            && config.encoder.as_deref().is_none_or(|only| only == name)
+        {
+            match crate::videotoolbox::VtEncoder::open(config) {
+                Ok(enc) => return Ok(Self(EncoderInner::Vt(enc))),
+                Err(e) => tracing::info!(encoder = name, "encoder unavailable: {e:#}"),
+            }
+        }
         Ok(Self(EncoderInner::Ff(FfEncoder::open(config)?)))
     }
 
@@ -852,6 +888,8 @@ impl Encoder {
                 e.set_bitrate(kbps);
                 true
             }
+            #[cfg(target_os = "macos")]
+            EncoderInner::Vt(e) => e.set_bitrate(kbps),
         }
     }
 
@@ -859,6 +897,8 @@ impl Encoder {
         match &self.0 {
             EncoderInner::Ff(e) => &e.name,
             EncoderInner::Pyro(_) => "pyrowave",
+            #[cfg(target_os = "macos")]
+            EncoderInner::Vt(e) => e.name(),
         }
     }
 
@@ -867,6 +907,8 @@ impl Encoder {
         match &self.0 {
             EncoderInner::Ff(e) => e.full_chroma,
             EncoderInner::Pyro(_) => false,
+            #[cfg(target_os = "macos")]
+            EncoderInner::Vt(_) => false,
         }
     }
 
@@ -875,6 +917,8 @@ impl Encoder {
         match &self.0 {
             EncoderInner::Ff(e) => e.wants_cpu_input(),
             EncoderInner::Pyro(e) => !e.is_zero_copy(),
+            #[cfg(target_os = "macos")]
+            EncoderInner::Vt(e) => !e.zero_copy,
         }
     }
 
@@ -893,6 +937,13 @@ impl Encoder {
                 EncoderInput::D3D11 { copy } => e.encode_d3d11(copy).map(Some),
                 #[cfg(target_os = "linux")]
                 EncoderInput::Dmabuf(buf) => e.encode_dmabuf(buf).map(Some),
+                #[cfg(target_os = "macos")]
+                EncoderInput::PixelBuffer(buf) => e.encode_pixel_buffer(buf).map(Some),
+            },
+            #[cfg(target_os = "macos")]
+            EncoderInner::Vt(e) => match input {
+                EncoderInput::Bgra { data, stride } => e.encode_bgra(data, stride, keyframe),
+                EncoderInput::PixelBuffer(buf) => e.encode(buf, keyframe),
             },
         }
     }

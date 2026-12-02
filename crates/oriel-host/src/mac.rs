@@ -1,0 +1,237 @@
+//! macOS: permissions, keeping the displays on, and what displays there are.
+
+use std::ffi::c_void;
+
+use anyhow::{Context, Result, bail};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGRect,
+};
+use objc2_core_graphics::{
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyAllDisplayModes, CGDisplayCopyDisplayMode,
+    CGDisplayIsBuiltin, CGDisplayMode, CGError, CGGetActiveDisplayList, CGMainDisplayID,
+    CGPreflightPostEventAccess, CGRequestPostEventAccess,
+    kCGDisplayShowDuplicateLowResolutionModes,
+};
+use oriel_proto::DisplayInfo;
+
+/// Connect to the window server: ScreenCaptureKit aborts a process without
+/// windows that has not.
+pub fn init_process() {
+    CGMainDisplayID();
+}
+
+/// What the user still has to allow before a session works fully, asking for
+/// it as macOS does. Without either, sharing starts but shows or does
+/// nothing.
+pub fn missing_permissions() -> Option<String> {
+    let mut missing = Vec::new();
+    if !oriel_sck::permitted() && !oriel_sck::request_permission() {
+        missing.push("Screen & System Audio Recording (to show the screen)");
+    }
+    if !CGPreflightPostEventAccess() && !CGRequestPostEventAccess() {
+        missing.push("Accessibility (to use the mouse and keyboard)");
+    }
+    (!missing.is_empty()).then(|| {
+        format!(
+            "This Mac does not let oriel be used remotely yet. On the Mac, allow oriel under \
+             System Settings → Privacy & Security → {}, then start it again",
+            missing.join(" and ")
+        )
+    })
+}
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOPMAssertionCreateWithName(
+        kind: &CFString,
+        level: u32,
+        name: &CFString,
+        id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionDeclareUserActivity(name: &CFString, kind: u32, id: *mut u32) -> i32;
+    fn IOPMAssertionRelease(id: u32) -> i32;
+}
+
+/// Keeps the displays on while it lives.
+pub struct KeepAwake(Option<u32>);
+
+/// Switch the displays on, and keep them on: macOS draws nothing while they
+/// sleep.
+pub fn keep_awake() -> KeepAwake {
+    const LEVEL_ON: u32 = 255;
+    const ACTIVE_LOCAL: u32 = 0;
+    let name = CFString::from_static_str("oriel: remote session");
+    let kind = CFString::from_static_str("PreventUserIdleDisplaySleep");
+    let (mut id, mut activity) = (0, 0);
+    // SAFETY: plain calls with valid arguments. The activity runs out by
+    // itself.
+    let held = unsafe {
+        IOPMAssertionDeclareUserActivity(&name, ACTIVE_LOCAL, &mut activity);
+        IOPMAssertionCreateWithName(&kind, LEVEL_ON, &name, &mut id) == 0
+    };
+    KeepAwake(held.then_some(id))
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            // SAFETY: created in `keep_awake`.
+            unsafe { IOPMAssertionRelease(id) };
+        }
+    }
+}
+
+/// The displays in use, the main one first.
+pub fn displays() -> Vec<CGDirectDisplayID> {
+    let mut ids = [0; 32];
+    let mut count = 0;
+    // SAFETY: room for as many as it is told.
+    let result = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if result != CGError::Success {
+        return Vec::new();
+    }
+    ids[..count as usize].to_vec()
+}
+
+/// Where the displays are on the desktop, in points.
+pub fn bounds() -> Vec<CGRect> {
+    displays()
+        .into_iter()
+        .map(|id| CGDisplayBounds(id))
+        .collect()
+}
+
+/// The display a client chose by its [`DisplayInfo::id`] (`None`: the main
+/// one).
+pub fn display(index: Option<u32>) -> Result<CGDirectDisplayID> {
+    let displays = displays();
+    match index {
+        Some(i) => displays.get(i as usize).copied(),
+        None => displays.first().copied(),
+    }
+    .with_context(|| match index {
+        Some(i) => format!("no display {i}"),
+        None => "no displays".into(),
+    })
+}
+
+/// Where a display is on the desktop, in points, and its size in pixels.
+pub fn layout(id: CGDirectDisplayID) -> Result<(CGRect, (u32, u32))> {
+    let mode = CGDisplayCopyDisplayMode(id).context("the display is gone")?;
+    let size = pixels(&mode);
+    if size.0 == 0 || size.1 == 0 {
+        bail!("the display has no size");
+    }
+    Ok((CGDisplayBounds(id), size))
+}
+
+pub fn pixels(mode: &CGDisplayMode) -> (u32, u32) {
+    (
+        CGDisplayMode::pixel_width(Some(mode)) as u32,
+        CGDisplayMode::pixel_height(Some(mode)) as u32,
+    )
+}
+
+/// Every mode the display can be set to, including those at low density.
+pub fn modes(id: CGDirectDisplayID) -> Vec<CFRetained<CGDisplayMode>> {
+    // SAFETY: the option is a boolean, and the array holds display modes.
+    unsafe {
+        let options = CFDictionary::<CFString, CFType>::from_slices(
+            &[kCGDisplayShowDuplicateLowResolutionModes],
+            &[CFBoolean::new(true).as_ref()],
+        );
+        let Some(modes) = CGDisplayCopyAllDisplayModes(id, Some(options.as_opaque())) else {
+            return Vec::new();
+        };
+        let modes = CFRetained::cast_unchecked::<CFArray<CGDisplayMode>>(modes);
+        modes
+            .iter()
+            .filter(|m| CGDisplayMode::is_usable_for_desktop_gui(Some(m)))
+            .collect()
+    }
+}
+
+pub fn list_displays() -> Vec<DisplayInfo> {
+    let mut list = Vec::new();
+    for (i, id) in displays().into_iter().enumerate() {
+        let Ok((_, (width, height))) = layout(id) else {
+            continue;
+        };
+        let refresh = CGDisplayCopyDisplayMode(id)
+            .map(|m| CGDisplayMode::refresh_rate(Some(&m)).round() as u32)
+            .filter(|&hz| hz > 0);
+        let mut sizes: Vec<_> = modes(id).iter().map(|m| pixels(m)).collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        sizes.dedup();
+        list.push(DisplayInfo {
+            id: i as u32,
+            name: if CGDisplayIsBuiltin(id) {
+                "Built-in display".into()
+            } else {
+                format!("Display {}", i + 1)
+            },
+            width,
+            height,
+            // Built-in displays report none.
+            refresh_hz: refresh.unwrap_or(60),
+            primary: id == CGMainDisplayID(),
+            modes: sizes,
+        });
+    }
+    list
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn LMGetKbdType() -> u8;
+    fn KBGetLayoutType(keyboard_type: i16) -> u32;
+}
+
+/// Whether macOS takes injected keys as coming from an ISO keyboard.
+pub fn iso_keyboard() -> bool {
+    const ISO: u32 = u32::from_be_bytes(*b"ISO ");
+    // SAFETY: plain queries of the current keyboard type.
+    unsafe { KBGetLayoutType(LMGetKbdType() as i16) == ISO }
+}
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOServiceMatching(name: *const std::ffi::c_char) -> *mut c_void;
+    fn IOServiceGetMatchingService(port: u32, matching: *mut c_void) -> u32;
+    fn IOServiceOpen(service: u32, task: u32, kind: u32, connection: *mut u32) -> i32;
+    fn IOServiceClose(connection: u32) -> i32;
+    fn IOObjectRelease(object: u32) -> i32;
+    fn IOHIDGetModifierLockState(connection: u32, selector: i32, state: *mut bool) -> i32;
+    fn IOHIDSetModifierLockState(connection: u32, selector: i32, state: bool) -> i32;
+    static mach_task_self_: u32;
+}
+
+/// Press Caps Lock. An injected key event alone does not switch it.
+pub fn toggle_caps_lock() -> Result<()> {
+    const CAPS_LOCK: i32 = 1;
+    const PARAM_CONNECT: u32 = 1;
+    // SAFETY: the service and connection are released again.
+    unsafe {
+        let service =
+            IOServiceGetMatchingService(0, IOServiceMatching(c"IOHIDSystem".as_ptr().cast()));
+        if service == 0 {
+            bail!("no IOHIDSystem");
+        }
+        let mut connection = 0;
+        let opened = IOServiceOpen(service, mach_task_self_, PARAM_CONNECT, &mut connection);
+        IOObjectRelease(service);
+        if opened != 0 {
+            bail!("cannot open IOHIDSystem ({opened:#x})");
+        }
+        let mut on = false;
+        let mut result = IOHIDGetModifierLockState(connection, CAPS_LOCK, &mut on);
+        if result == 0 {
+            result = IOHIDSetModifierLockState(connection, CAPS_LOCK, !on);
+        }
+        IOServiceClose(connection);
+        if result != 0 {
+            bail!("cannot switch Caps Lock ({result:#x})");
+        }
+    }
+    Ok(())
+}

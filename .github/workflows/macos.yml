@@ -1,0 +1,42 @@
+name: macOS
+# Builds and tests the workspace on a Mac, and shares the runner's own screen
+# with a client there (scripts/test-macos-host.sh).
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "!crates/oriel-hub/**"
+      - "!crates/oriel-android/**"
+      - "nix/pyrowave.nix"
+      - "scripts/*macos*"
+      - "Cargo.*"
+      - "flake.*"
+      - ".github/workflows/macos.yml"
+permissions:
+  contents: read
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - run: nix develop --command cargo clippy --workspace --exclude oriel-hub --exclude oriel-android --all-targets -- -D warnings
+      - run: nix develop --command cargo test --workspace --exclude oriel-hub --exclude oriel-android -- --nocapture --test-threads=1
+      - run: nix develop --command cargo build --release -p oriel
+      - name: Share the screen
+        run: nix develop --command scripts/test-macos-host.sh out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: macos-test
+          path: |
+            out/*.log
+            out/*.png

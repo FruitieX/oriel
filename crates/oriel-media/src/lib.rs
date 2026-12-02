@@ -2,7 +2,7 @@
 //!
 //! The encoder takes either CPU BGRA frames or, without a copy, the
 //! platform's GPU frames: D3D11 textures on Windows (NVENC, AMF) and DMA-BUFs
-//! on Linux (VAAPI). The decoder prefers the platform's hardware
+//! on Linux (VAAPI) and CoreVideo pixel buffers on macOS (VideoToolbox). The decoder prefers the platform's hardware
 //! decoder and hands out CPU-side YUV frames. Android has no FFmpeg: it
 //! decodes with MediaCodec (see `android`) and cannot encode.
 
@@ -22,6 +22,8 @@ mod encoder;
 pub mod pyrowave;
 #[cfg(not(target_os = "android"))]
 mod util;
+#[cfg(target_os = "macos")]
+mod videotoolbox;
 
 #[cfg(not(target_os = "android"))]
 pub use decoder::{DecodedFrame, Decoder, Frame};
@@ -39,6 +41,9 @@ pub use pyrowave::{
     EXTERNAL_MEMORY_HANDLE as PYROWAVE_EXTERNAL_MEMORY, ExternalPlane, PyroDecoder,
     available as pyrowave_available,
 };
+
+#[cfg(target_os = "macos")]
+pub use videotoolbox::PixelBuffer;
 
 #[cfg(target_os = "android")]
 mod android;

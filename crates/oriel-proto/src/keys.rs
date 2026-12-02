@@ -152,6 +152,98 @@ pub fn hid_to_set1(usage: u16) -> Option<u16> {
     })
 }
 
+/// Map a HID usage to a macOS virtual key code (`kVK_*`). On ISO keyboards
+/// macOS has the key left of 1 and the one right of left Shift the other way
+/// around (`iso`). Print Screen, Scroll Lock and Pause are F13 to F15, the
+/// keys in their place on Apple's keyboards.
+pub fn hid_to_mac(usage: u16, iso: bool) -> Option<u16> {
+    const LETTERS: [u16; 26] = [
+        0x00, 0x0B, 0x08, 0x02, 0x0E, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2E, 0x2D, 0x1F,
+        0x23, 0x0C, 0x0F, 0x01, 0x11, 0x20, 0x09, 0x0D, 0x07, 0x10, 0x06,
+    ];
+    const DIGITS: [u16; 10] = [0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19, 0x1D];
+    const F1_12: [u16; 12] = [
+        0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F,
+    ];
+    const F13_20: [u16; 8] = [0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A];
+    const NUMPAD1_9: [u16; 9] = [0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5B, 0x5C];
+    const GRAVE: u16 = 0x32;
+    const ISO_SECTION: u16 = 0x0A;
+    Some(match usage {
+        A..=Z => LETTERS[(usage - A) as usize],
+        DIGIT1..=DIGIT0 => DIGITS[(usage - DIGIT1) as usize],
+        ENTER => 0x24,
+        ESCAPE => 0x35,
+        BACKSPACE => 0x33,
+        TAB => 0x30,
+        SPACE => 0x31,
+        MINUS => 0x1B,
+        EQUAL => 0x18,
+        BRACKET_LEFT => 0x21,
+        BRACKET_RIGHT => 0x1E,
+        BACKSLASH | NON_US_HASH => 0x2A,
+        SEMICOLON => 0x29,
+        QUOTE => 0x27,
+        BACKQUOTE => {
+            if iso {
+                ISO_SECTION
+            } else {
+                GRAVE
+            }
+        }
+        NON_US_BACKSLASH => {
+            if iso {
+                GRAVE
+            } else {
+                ISO_SECTION
+            }
+        }
+        COMMA => 0x2B,
+        PERIOD => 0x2F,
+        SLASH => 0x2C,
+        CAPS_LOCK => 0x39,
+        F1..=F12 => F1_12[(usage - F1) as usize],
+        PRINT_SCREEN => F13_20[0],
+        SCROLL_LOCK => F13_20[1],
+        PAUSE => F13_20[2],
+        F13..=0x6F => F13_20[(usage - F13) as usize], // F13..F20
+        INSERT => 0x72,                               // Help
+        HOME => 0x73,
+        PAGE_UP => 0x74,
+        DELETE => 0x75,
+        END => 0x77,
+        PAGE_DOWN => 0x79,
+        ARROW_RIGHT => 0x7C,
+        ARROW_LEFT => 0x7B,
+        ARROW_DOWN => 0x7D,
+        ARROW_UP => 0x7E,
+        NUM_LOCK => 0x47, // Clear
+        NUMPAD_DIVIDE => 0x4B,
+        NUMPAD_MULTIPLY => 0x43,
+        NUMPAD_SUBTRACT => 0x4E,
+        NUMPAD_ADD => 0x45,
+        NUMPAD_ENTER => 0x4C,
+        NUMPAD1..=NUMPAD9 => NUMPAD1_9[(usage - NUMPAD1) as usize],
+        NUMPAD0 => 0x52,
+        NUMPAD_DECIMAL => 0x41,
+        NUMPAD_EQUAL => 0x51,
+        CONTEXT_MENU => 0x6E,
+        INTL_RO => 0x5E,
+        KANA_MODE | CONVERT => 0x68,
+        NON_CONVERT => 0x66,
+        INTL_YEN => 0x5D,
+        CONTROL_LEFT => 0x3B,
+        SHIFT_LEFT => 0x38,
+        ALT_LEFT => 0x3A,
+        META_LEFT => 0x37,
+        CONTROL_RIGHT => 0x3E,
+        SHIFT_RIGHT => 0x3C,
+        ALT_RIGHT => 0x3D,
+        META_RIGHT => 0x36,
+        _ => return None,
+    })
+}
+
 /// Map a HID usage to a Linux evdev key code (`KEY_*`).
 pub fn hid_to_evdev(usage: u16) -> Option<u16> {
     const LETTERS: [u16; 26] = [
@@ -257,5 +349,29 @@ mod tests {
         }
         assert_eq!(hid_to_evdev(ARROW_UP), Some(103));
         assert_eq!(hid_to_evdev(META_LEFT), Some(125));
+    }
+
+    #[test]
+    fn mac_codes() {
+        // The same key, named through Windows and through macOS.
+        assert_eq!(hid_to_mac(A, false), Some(0x00));
+        assert_eq!(hid_to_mac(Z, false), Some(0x06));
+        assert_eq!(hid_to_mac(DIGIT0, false), Some(0x1D));
+        assert_eq!(hid_to_mac(F12, false), Some(0x6F));
+        assert_eq!(hid_to_mac(NUMPAD9, false), Some(0x5C));
+        assert_eq!(hid_to_mac(META_LEFT, false), Some(0x37));
+        assert_eq!(hid_to_mac(BACKQUOTE, false), Some(0x32));
+        assert_eq!(hid_to_mac(BACKQUOTE, true), Some(0x0A));
+        // No two keys share a code, except those macOS does not tell apart.
+        let mut seen = std::collections::HashMap::new();
+        for usage in 0..=0xE7 {
+            let aliases = [NON_US_HASH, PRINT_SCREEN, SCROLL_LOCK, PAUSE, CONVERT];
+            let Some(code) = hid_to_mac(usage, false) else {
+                continue;
+            };
+            if !aliases.contains(&usage) {
+                assert_eq!(seen.insert(code, usage), None, "usage {usage:#x}");
+            }
+        }
     }
 }

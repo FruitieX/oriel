@@ -7,6 +7,8 @@ mod gamepad;
 #[cfg(target_os = "linux")]
 mod gnome;
 pub mod input;
+#[cfg(target_os = "macos")]
+mod mac;
 mod modes;
 mod pipeline;
 mod ratecontrol;
@@ -29,10 +31,10 @@ pub(crate) fn host_us() -> u64 {
         .as_micros() as u64
 }
 
-/// Whether this platform can share its real desktop (Windows, or Linux
-/// under GNOME); otherwise only the test pattern is available.
+/// Whether this platform can share its real desktop (Windows, macOS, or
+/// Linux under GNOME); otherwise only the test pattern is available.
 pub fn native_hosting_available() -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     return true;
     #[cfg(target_os = "linux")]
     return gnome::GnomeSession::available();
@@ -46,4 +48,6 @@ pub fn native_hosting_available() -> bool {
 pub fn init_process() {
     #[cfg(windows)]
     win::init_process();
+    #[cfg(target_os = "macos")]
+    mac::init_process();
 }

@@ -13,11 +13,15 @@ use crate::cursor::CursorPos;
 mod android;
 #[cfg(windows)]
 mod dxgi;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "linux")]
 mod pipewire;
 #[cfg(windows)]
 mod sudovda;
 pub mod test_pattern;
+#[cfg(target_os = "macos")]
+mod virtual_display;
 #[cfg(windows)]
 mod wgc;
 
@@ -77,6 +81,12 @@ pub trait Capturer {
         anyhow::bail!("capture source has no GPU frames")
     }
 
+    /// The latest image, for encoding it where it is.
+    #[cfg(target_os = "macos")]
+    fn pixel_buffer(&mut self) -> Result<&oriel_media::PixelBuffer> {
+        anyhow::bail!("capture source has no GPU frames")
+    }
+
     /// The encoder keeps failing on this capturer's GPU frames. True if
     /// reopening it gives frames it may have more luck with.
     fn gpu_frames_failed(&mut self) -> bool {
@@ -105,6 +115,8 @@ pub fn virtual_display_available(source: SourceKind) -> bool {
         SourceKind::Auto => crate::gnome::GnomeSession::available(),
         #[cfg(windows)]
         SourceKind::Auto => sudovda::available(),
+        #[cfg(target_os = "macos")]
+        SourceKind::Auto => virtual_display::available(),
         _ => false,
     }
 }
@@ -171,6 +183,8 @@ pub fn list_displays(source: SourceKind) -> Vec<DisplayInfo> {
             tracing::warn!("cannot enumerate displays: {e:#}");
             Vec::new()
         }),
+        #[cfg(target_os = "macos")]
+        SourceKind::Auto => crate::mac::list_displays(),
         #[cfg(target_os = "android")]
         SourceKind::Auto => android::display().into_iter().collect(),
         _ => vec![test_pattern::display()],
@@ -217,6 +231,8 @@ pub fn set_display_mode(
     match source {
         #[cfg(windows)]
         SourceKind::Auto => Ok(Box::new(dxgi::set_display_mode(display, width, height)?)),
+        #[cfg(target_os = "macos")]
+        SourceKind::Auto => macos::set_mode(display, (width, height)),
         _ => {
             let _ = (display, width, height);
             anyhow::bail!("this host cannot change its resolution")
@@ -269,6 +285,8 @@ pub fn open(
             }
             Ok(Box::new(pipewire::PipeWireCapturer::open(target)?))
         }
+        #[cfg(target_os = "macos")]
+        SourceKind::Auto => Ok(Box::new(macos::ScreenCapturer::open(target)?)),
         _ => {
             let _ = target;
             Ok(Box::new(test_pattern::TestPattern::new(test.clone())))
