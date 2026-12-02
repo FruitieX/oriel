@@ -17,6 +17,7 @@ oriel-client = { path = "crates/oriel-client" }
 oriel-audio = { path = "crates/oriel-audio" }
 oriel-clipboard = { path = "crates/oriel-clipboard" }
 oriel-sck = { path = "crates/oriel-sck" }
+oriel-xr = { path = "crates/oriel-xr" }
 
 anyhow = "=1.0.104"
 thiserror = "=2.0.21"

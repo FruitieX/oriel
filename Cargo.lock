@@ -1790,6 +1790,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "glam"
+version = "0.31.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74a4d85559e2637d3d839438b5b3d75c31e655276f9544d72475c36b92fabbed"
+
+[[package]]
 name = "glib"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3511,6 +3517,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "openxr"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53770c8f7d3f185bcb577b78f2ed8e33bbf7cdf5cd57fb68b5ec0b4117b79de6"
+dependencies = [
+ "libc",
+ "openxr-sys",
+]
+
+[[package]]
+name = "openxr-sys"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "febb5d50cee7b964b69d5b7a810ed9620fc64f41382ffefe05434754c7a48877"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3575,6 +3600,7 @@ dependencies = [
  "oriel-media",
  "oriel-net",
  "oriel-proto",
+ "oriel-xr",
  "serde",
  "tokio",
  "tracing",
@@ -3738,6 +3764,7 @@ dependencies = [
  "anyhow",
  "ash",
  "ffmpeg-sys-next",
+ "libc",
  "libloading 0.9.1",
  "ndk",
  "objc2 0.6.5",
@@ -3803,6 +3830,35 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
  "tracing",
+]
+
+[[package]]
+name = "oriel-xr"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "crossbeam-channel",
+ "egui",
+ "egui-wgpu",
+ "evdev",
+ "glam",
+ "libc",
+ "libloading 0.9.1",
+ "openxr",
+ "oriel-client",
+ "oriel-media",
+ "oriel-net",
+ "oriel-proto",
+ "parking_lot 0.13.0",
+ "png",
+ "quinn",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml 1.2.1+spec-1.1.0",
+ "tracing",
+ "wgpu",
 ]
 
 [[package]]

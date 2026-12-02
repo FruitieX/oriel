@@ -8,11 +8,12 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyAllDisplayModes, CGDisplayCopyDisplayMode,
-    CGDisplayIsBuiltin, CGDisplayMode, CGError, CGGetActiveDisplayList, CGMainDisplayID,
-    CGPreflightPostEventAccess, CGRequestPostEventAccess,
+    CGDisplayIsBuiltin, CGDisplayMode, CGDisplayVendorNumber, CGError, CGGetActiveDisplayList,
+    CGMainDisplayID, CGPreflightPostEventAccess, CGRequestPostEventAccess,
     kCGDisplayShowDuplicateLowResolutionModes,
 };
 use oriel_proto::DisplayInfo;
+use parking_lot::Mutex;
 
 /// Connect to the window server: ScreenCaptureKit aborts a process without
 /// windows that has not.
@@ -171,6 +172,39 @@ pub fn displays() -> Vec<CGDirectDisplayID> {
     ids[..count as usize].to_vec()
 }
 
+/// The virtual displays there are, with the pixels they were made with.
+pub static VIRTUAL_SIZES: Mutex<Vec<(CGDirectDisplayID, (u32, u32))>> = Mutex::new(Vec::new());
+
+/// What macOS makes of the displays in use, for the log.
+pub fn describe_displays() -> String {
+    displays()
+        .into_iter()
+        .map(|id| {
+            let b = CGDisplayBounds(id);
+            format!(
+                "{id}: {}×{} at {},{}, mode {:?}",
+                b.size.width,
+                b.size.height,
+                b.origin.x,
+                b.origin.y,
+                CGDisplayCopyDisplayMode(id).map(|m| pixels(&m)),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The vendor oriel's virtual displays say they are from.
+pub const VIRTUAL_VENDOR: u32 = 0x6f72;
+
+/// The displays in the order clients know them by: oriel's virtual ones
+/// last, so that one that appears does not renumber the others.
+fn numbered() -> Vec<CGDirectDisplayID> {
+    let mut ids = displays();
+    ids.sort_by_key(|id| CGDisplayVendorNumber(*id) == VIRTUAL_VENDOR);
+    ids
+}
+
 /// Where the displays are on the desktop, in points.
 pub fn bounds() -> Vec<CGRect> {
     displays()
@@ -182,10 +216,9 @@ pub fn bounds() -> Vec<CGRect> {
 /// The display a client chose by its [`DisplayInfo::id`] (`None`: the main
 /// one).
 pub fn display(index: Option<u32>) -> Result<CGDirectDisplayID> {
-    let displays = displays();
     match index {
-        Some(i) => displays.get(i as usize).copied(),
-        None => displays.first().copied(),
+        Some(i) => numbered().get(i as usize).copied(),
+        None => displays().first().copied(),
     }
     .with_context(|| match index {
         Some(i) => format!("no display {i}"),
@@ -195,8 +228,17 @@ pub fn display(index: Option<u32>) -> Result<CGDirectDisplayID> {
 
 /// Where a display is on the desktop, in points, and its size in pixels.
 pub fn layout(id: CGDirectDisplayID) -> Result<(CGRect, (u32, u32))> {
-    let mode = CGDisplayCopyDisplayMode(id).context("the display is gone")?;
-    let size = pixels(&mode);
+    let size = match CGDisplayCopyDisplayMode(id) {
+        Some(mode) => pixels(&mode),
+        // Some Macs (virtual ones at least) have none for a virtual display.
+        None if displays().contains(&id) => VIRTUAL_SIZES
+            .lock()
+            .iter()
+            .find(|(display, _)| *display == id)
+            .map(|(_, size)| *size)
+            .context("the display has no mode")?,
+        None => bail!("the display is gone"),
+    };
     if size.0 == 0 || size.1 == 0 {
         bail!("the display has no size");
     }
@@ -231,7 +273,7 @@ pub fn modes(id: CGDirectDisplayID) -> Vec<CFRetained<CGDisplayMode>> {
 
 pub fn list_displays() -> Vec<DisplayInfo> {
     let mut list = Vec::new();
-    for (i, id) in displays().into_iter().enumerate() {
+    for (i, id) in numbered().into_iter().enumerate() {
         let Ok((_, (width, height))) = layout(id) else {
             continue;
         };

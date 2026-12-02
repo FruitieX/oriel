@@ -449,7 +449,7 @@ impl Viewer {
             .surface
             .as_ref()
             .map(|s| (s.width, s.height))
-            .or(gfx.renderer.video_size())?;
+            .or(gfx.renderer.video.size())?;
         let window = self.video_area()?;
         Some(
             self.view
@@ -1374,11 +1374,7 @@ impl Viewer {
         if let Some(picture) = self.next_picture.take()
             && let Some(gfx) = &mut self.gfx
         {
-            match picture {
-                crate::decode::Picture::Cpu(frame) => gfx.renderer.upload(&frame),
-                #[cfg(zero_copy)]
-                crate::decode::Picture::Gpu(picture) => gfx.renderer.show_gpu(picture),
-            }
+            gfx.renderer.video.show(picture);
         }
         let viewport = self.viewport();
         let Some(gfx) = &mut self.gfx else { return };
@@ -2388,7 +2384,7 @@ impl ApplicationHandler<UiEvent> for Viewer {
             }
             UiEvent::Refresh => {}
             UiEvent::Host(msg) => self.handle_host(event_loop, msg),
-            UiEvent::CursorPosition { x, y } => {
+            UiEvent::CursorPosition { x, y, .. } => {
                 if let Some(c) = &mut self.host_cursor {
                     c.x = x;
                     c.y = y;

@@ -71,6 +71,34 @@ Read [docs/architecture.md](docs/architecture.md) first.
   release builds go to `dist/` (debug builds overflowed the Windows main
   thread stack).
 
+## Steam Frame (VR viewer)
+
+- `nix develop .#frame --command scripts/build-frame.sh` cross-compiles for
+  ARM64 with `cargo zigbuild` against glibc 2.36 symbols and packages it with
+  FFmpeg (BtbN's LGPL build) and `packaging/frame/install.sh`. The headers and
+  libraries of ALSA, PipeWire and udev are nixpkgs' ARM64 ones, fetched from
+  the binary cache; SteamOS has its own. The result runs under `qemu-aarch64`
+  with those libraries (`-L` a directory with `lib/ld-linux-aarch64.so.1`,
+  `-E LD_LIBRARY_PATH=...`): try `--version` and `connect --headless` after
+  changing what is bundled.
+- Without a headset: Monado's simulated one. Start `monado-service` with
+  `XRT_COMPOSITOR_NULL=1` (its stdin must stay open, and `XDG_RUNTIME_DIR`
+  short), then `XR_RUNTIME_JSON=<monado>/share/openxr/1/openxr_monado.json
+  oriel vr <host> --capture DIR` saves what the screens show. With
+  `XRT_COMPOSITOR_FORCE_WAYLAND=1` under a headless Weston (`--debug`),
+  `weston-screenshooter` shows both eyes' view. `ORIEL_DEBUG_MENU=1` opens the
+  menu.
+- `scripts/test-vm.sh` (needs KVM) tests the V4L2 decoder against the kernel's
+  virtual codec, and the keyboard and mouse input with uinput devices.
+- `ORIEL_DEBUG_SURFACES=3 oriel connect <host> --headless N` streams three
+  displays, the added ones virtual (`d1`: display 1 as the second).
+- Facts about the Frame that the code relies on, from other people's
+  measurements: SteamVR takes Vulkan 1.2 at most, has no passthrough extension
+  (the room shows through `ALPHA_BLEND`, and only where a projection layer lies
+  under the quads), and draws quads over projection layers in any order. The
+  decoder is `/dev/video-dec0`; importing a DMA-BUF anew for every frame
+  crashed its kernel.
+
 ## Android
 
 - `nix develop .#android` has the SDK, NDK and Rust's Android targets.

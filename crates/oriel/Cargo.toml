@@ -18,6 +18,9 @@ tracing-subscriber.workspace = true
 clap.workspace = true
 serde.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+oriel-xr.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 tray-icon.workspace = true
 windows = { workspace = true, features = [

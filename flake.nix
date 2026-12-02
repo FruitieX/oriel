@@ -323,6 +323,48 @@
             hash = "sha256-lIgbmVwjmvEoKbJzakNfE3ocQSNqObBVmLb040KZrIM=";
           };
 
+          # Cross-compiling for the Steam Frame (SteamOS on ARM64, glibc 2.39):
+          # zig links against an older glibc's symbols, whatever nixpkgs
+          # has. Headers and libraries of what SteamOS brings (ALSA, PipeWire,
+          # udev) come from nixpkgs' ARM64 packages, only to build against.
+          frameShell =
+            let
+              arm = pkgsFor "aarch64-linux";
+              # As ffmpeg-win64, LGPL with software decoders to fall back on.
+              ffmpeg-arm64 = pkgs.fetchzip {
+                url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n8.1.3-27-g8dca1586f4-linuxarm64-lgpl-shared-8.1.tar.xz";
+                hash = "sha256-+WSHCc6X3/K0PpptQFVcun48XkAi0AiZVxnIk6AJffo=";
+              };
+            in
+            pkgs.mkShell {
+              nativeBuildInputs = with pkgs; [
+                (rust-bin.stable.latest.default.override {
+                  extensions = [ "clippy" ];
+                  targets = [ "aarch64-unknown-linux-gnu" ];
+                })
+                cargo-zigbuild
+                zig
+                pkg-config
+                cmake
+                ninja
+                # License notices (scripts/rust-notices.sh)
+                cargo-about
+                jq
+                # The icon, and where libraries find each other.
+                resvg
+                patchelf
+              ];
+              LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+              ORIEL_FFMPEG_ARM64 = ffmpeg-arm64;
+              ORIEL_FRAME_PKG_CONFIG_PATH = lib.makeSearchPathOutput "dev" "lib/pkgconfig" [
+                arm.alsa-lib
+                arm.pipewire
+                arm.systemdLibs
+              ];
+              ORIEL_FRAME_GLIBC_HEADERS = "${arm.glibc.dev}/include";
+              shellHook = remapPathsHook;
+            };
+
           androidShell =
             { emulator }:
             let
@@ -377,11 +419,16 @@
               LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
             };
         in
-        {
+        lib.optionalAttrs windowsCross {
+          # The Steam Frame client: `scripts/build-frame.sh`.
+          frame = frameShell;
+        }
+        // {
           # The Android client: `scripts/build-android.sh` builds the APK.
           android = androidShell { emulator = true; };
           # The same without the emulator, for CI.
           android-ci = androidShell { emulator = false; };
+
 
           default = pkgs.mkShell (
             {

@@ -71,8 +71,8 @@ impl ScreenCapturer {
     pub fn open(target: super::Target) -> Result<Self> {
         match target {
             super::Target::Display(index) => Self::open_display(mac::display(index)?, None),
-            super::Target::Virtual(mode) => {
-                let display = virtual_display(mode)?;
+            super::Target::Virtual(mode, number) => {
+                let display = virtual_display(mode, number)?;
                 Self::open_display(display.id(), Some(display.clone())).inspect_err(|_| {
                     // The pipeline retries: keep the display for that, rather
                     // than adding and removing one every time.
@@ -183,6 +183,7 @@ impl Capturer for ScreenCapturer {
             top: self.bounds.origin.y as i32,
             width: self.size.0,
             height: self.size.1,
+            session: 0,
         }
     }
 
@@ -368,18 +369,21 @@ fn unpremultiply(rgba: &mut [u8]) {
     }
 }
 
-/// The virtual display in this mode, created on first use.
-fn virtual_display(mode: VirtualMode) -> Result<Arc<VirtualDisplay>> {
-    static CURRENT: Mutex<Option<(VirtualMode, Weak<VirtualDisplay>)>> = Mutex::new(None);
-    let mut current = CURRENT.lock();
-    if let Some((m, display)) = current.as_ref()
-        && *m == mode
-        && let Some(display) = display.upgrade()
+/// The virtual display of this number and mode, created on first use.
+fn virtual_display(mode: VirtualMode, number: u32) -> Result<Arc<VirtualDisplay>> {
+    type Running = ((VirtualMode, u32), Weak<VirtualDisplay>);
+    static RUNNING: Mutex<Vec<Running>> = Mutex::new(Vec::new());
+    let mut running = RUNNING.lock();
+    running.retain(|(_, display)| display.strong_count() > 0);
+    if let Some(display) = running
+        .iter()
+        .find(|(key, _)| *key == (mode, number))
+        .and_then(|(_, display)| display.upgrade())
     {
         return Ok(display);
     }
-    let display = Arc::new(VirtualDisplay::new(mode)?);
-    *current = Some((mode, Arc::downgrade(&display)));
+    let display = Arc::new(VirtualDisplay::new(mode, number)?);
+    running.push(((mode, number), Arc::downgrade(&display)));
     Ok(display)
 }
 

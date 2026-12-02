@@ -1,7 +1,8 @@
 name: Release
 # A GitHub prerelease on every push to main that touches what the apps are
 # built from: the release-signed Android APK (for Obtainium on the family's
-# phones) and the Windows installer and portable ZIP.
+# phones), the Windows installer and portable ZIP, and the Steam Frame
+# package.
 #
 # Both go into the same release: Obtainium only looks at the newest release
 # and gives up if it has no APK, so a Windows-only release would stop the
@@ -31,6 +32,7 @@ on:
       - packaging/**
       - scripts/build-android.sh
       - scripts/build-windows.sh
+      - scripts/build-frame.sh
       - scripts/package-windows.sh
       - scripts/run-host-dev.bat
       - scripts/rust-notices.sh
@@ -123,12 +125,30 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  frame:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Build the Steam Frame package
+        run: nix develop .#frame --command scripts/build-frame.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frame
+          path: dist/oriel-*-steam-frame.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
   # Runs when either build succeeds, so a broken one does not hold up the
   # other. A release always needs an APK (see the top): when the Android
   # build failed, the newest release's APK is carried over. When the
   # Windows build failed, the release has no Windows files.
   publish:
-    needs: [android, windows]
+    needs: [android, windows, frame]
     if: always() && (needs.android.result == 'success' || needs.windows.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -138,6 +158,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       ANDROID_OK: ${{ needs.android.result == 'success' }}
       WINDOWS_OK: ${{ needs.windows.result == 'success' }}
+      FRAME_OK: ${{ needs.frame.result == 'success' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -175,6 +196,12 @@ jobs:
             notes+=$'\n'"- Windows: \`oriel-windows-x64-setup-${build}.exe\` installs the hosting service and the tray app (and updates an existing install); \`oriel-windows-x64-portable-${build}.zip\` runs without installing. Not code-signed: SmartScreen asks to confirm (More info → Run anyway)."
           else
             notes+=$'\n'"- Windows: the build failed for this commit; use an earlier release."
+          fi
+          if [[ $FRAME_OK == true ]]; then
+            cp artifacts/oriel-*-steam-frame.tar.gz "release/oriel-steam-frame-${build}.tar.gz"
+            notes+=$'\n'"- Steam Frame: \`oriel-steam-frame-${build}.tar.gz\` (see docs/steam-frame.md)."
+          else
+            notes+=$'\n'"- Steam Frame: the build failed for this commit; use an earlier release."
           fi
           (cd release && sha256sum -- * > SHA256SUMS.txt)
           cat release/SHA256SUMS.txt

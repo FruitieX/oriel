@@ -154,6 +154,18 @@ enum Command {
         #[arg(long, default_value_t = 2.0)]
         screenshot_after: f64,
     },
+    /// Show a computer's displays as screens in a VR headset (Linux, for
+    /// the Steam Frame; needs an OpenXR runtime such as SteamVR).
+    Vr {
+        /// Host to connect to at the start (default: the last one).
+        host: Option<String>,
+        /// Testing: after this many seconds, save what the screens show to
+        /// `--capture` and quit.
+        #[arg(long, hide = true, default_value_t = 5.0)]
+        capture_after: f64,
+        #[arg(long, hide = true)]
+        capture: Option<PathBuf>,
+    },
     /// List paired hosts.
     Hosts,
     /// Forget a paired host.
@@ -498,6 +510,21 @@ fn run() -> Result<()> {
                 },
             )
         }
+        #[cfg(target_os = "linux")]
+        Command::Vr {
+            host,
+            capture,
+            capture_after,
+        } => oriel_xr::run(
+            runtime()?,
+            paths,
+            oriel_xr::Options {
+                host,
+                capture: capture.map(|dir| (dir, Duration::from_secs_f64(capture_after))),
+            },
+        ),
+        #[cfg(not(target_os = "linux"))]
+        Command::Vr { .. } => bail!("the VR viewer runs on Linux only (on the headset)"),
         Command::Hosts => {
             let store = TrustStore::load(&paths.known_hosts())?;
             if store.peers.is_empty() {

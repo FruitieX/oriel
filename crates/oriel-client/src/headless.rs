@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use oriel_proto::{HostMsg, InputEvent, StreamSettings};
+use oriel_proto::{HostMsg, InputEvent, StreamSettings, SurfaceSource, VirtualMode};
 
 use crate::{
     connection,
@@ -53,6 +53,28 @@ pub async fn run(
     s.send(oriel_proto::ClientMsg::SetAutoBitrate {
         enabled: std::env::var_os("ORIEL_HEADLESS_FIXED_BITRATE").is_none(),
     });
+    // Debugging aid: ORIEL_DEBUG_SURFACES=3 streams as many displays, the
+    // added ones virtual (or "d1": the host's display 1), each with its
+    // frames counted. The last is removed halfway.
+    let mut added = Vec::new();
+    if let Ok(spec) = std::env::var("ORIEL_DEBUG_SURFACES") {
+        if connected.host_protocol < oriel_proto::MULTI_SURFACE_PROTOCOL {
+            bail!("the host streams one display only");
+        }
+        let display = spec.strip_prefix('d').and_then(|d| d.parse().ok());
+        let count = if display.is_some() { 2 } else { spec.parse()? };
+        for id in 2..=count {
+            let source = match display {
+                Some(d) => SurfaceSource::Display(d),
+                None => SurfaceSource::Virtual(VirtualMode {
+                    width: 1280 + 160 * id,
+                    height: 1000,
+                    refresh_hz: 60,
+                }),
+            };
+            added.push((id, s.add_surface(id, source), 0u64));
+        }
+    }
     let start = Instant::now();
     let mut frames = 0u64;
     let mut last_report = Instant::now();
@@ -89,6 +111,18 @@ pub async fn run(
             Ok(None) => break,
             Err(_) => None,
         };
+        for (_, surface, count) in &mut added {
+            if surface.frames.take(Instant::now()).is_some() {
+                *count += 1;
+            }
+        }
+        if start.elapsed() > duration / 2
+            && added.len() > 1
+            && let Some((id, _, count)) = added.pop()
+        {
+            println!("removing surface {id} after {count} frames");
+            s.remove_surface(id);
+        }
         match ev {
             Some(UiEvent::FrameReady) => {
                 if let Some(ready) = s.frames.take(Instant::now()) {
@@ -115,6 +149,7 @@ pub async fn run(
                 }
             }
             Some(UiEvent::Host(HostMsg::SurfaceStarted(info))) => println!("surface: {info:?}"),
+            Some(UiEvent::Host(HostMsg::SurfaceEnded { id })) => println!("surface {id} ended"),
             Some(UiEvent::Host(HostMsg::Notice { text })) => println!("host: {text}"),
             Some(UiEvent::Host(HostMsg::Health(h))) => println!(
                 "host: sent {} of {} fps, target {:.1} Mbit/s, loss {:.1}%{}",
@@ -186,7 +221,8 @@ pub async fn run(
         if !still {
             wiggle += 1;
             s.input(InputEvent::MouseMove {
-                surface: 1,
+                // Over every surface in turn.
+                surface: 1 + (wiggle as u32 / 100) % (1 + added.len() as u32),
                 x: 400 + (wiggle % 200),
                 y: 300,
             });
@@ -213,6 +249,18 @@ pub async fn run(
                     a.buffered_ms, a.lost, a.underruns
                 );
             }
+            for (id, surface, count) in &added {
+                let mut stats = surface.stats.lock();
+                let summary = stats.summary();
+                println!(
+                    "surface {id}: {}x{} via {}: {:.0} fps, {:.1} Mbit/s, presented {count}",
+                    stats.resolution.0,
+                    stats.resolution.1,
+                    stats.decoder,
+                    summary.fps,
+                    summary.mbps
+                );
+            }
             last_report = Instant::now();
         }
     }
@@ -220,6 +268,9 @@ pub async fn run(
     tokio::time::sleep(Duration::from_millis(200)).await;
     if frames == 0 {
         bail!("no frames were decoded");
+    }
+    if let Some((id, ..)) = added.iter().find(|(_, _, count)| *count == 0) {
+        bail!("no frames were decoded on surface {id}");
     }
     Ok(())
 }

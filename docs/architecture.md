@@ -11,6 +11,7 @@
 | `oriel-sck` | ScreenCaptureKit streams (macOS), for the screen and system sound |
 | `oriel-host` | Capture backends, input injection, capture→encode pipeline, sessions |
 | `oriel-client` | Viewer window (winit, wgpu, egui), decoder thread, headless mode |
+| `oriel-xr` | VR viewer (Linux): OpenXR, screens in the room, evdev input |
 | `oriel` | The CLI binary |
 
 ## Connection
@@ -36,6 +37,22 @@ Streams:
   sequentially (inter-coded video must be decoded in order).
 - **Datagrams**: cursor positions and audio host→client, `FrameAck`
   client→host.
+
+## Several displays
+
+A session starts with one surface (`MAIN_SURFACE`). The client can add up to
+three more (`ClientMsg::AddSurface`): other displays, or virtual monitors of
+their own. The host runs a capture → encode pipeline for each, with its own
+pacing and automatic bitrate (what the client reports about the link is
+divided by each surface's share of the traffic); settings apply to all. The
+client has a decoder for each. Frames of all surfaces are sent, and read, in
+the order they were encoded.
+
+Positions name their surface; buttons and keys always go with the main one.
+That matters under GNOME, where each surface has a Mutter session of its own
+and a press and its release have to go through the same one. Virtual monitors
+are numbered by surface, so that Windows and macOS remember where each was
+arranged. Displays the client adds are shown only by the VR viewer so far.
 
 ## Pacing
 
@@ -164,6 +181,28 @@ the same rate control is far worse). PyroWave frames need no refresh.
 Audio stops after 100 ms of digital silence without advancing the sequence
 number, so the client sees no loss and simply re-primes its buffer. The window cursor is set to the host's cursor image; in relative mode
 the pointer is locked and raw motion is sent.
+
+On ARM (the Steam Frame) decoding goes through V4L2's stateful decoder
+interface (`oriel-media/src/v4l2.rs`), in lockstep: one access unit in, its
+picture out. The picture buffers are exported as DMA-BUFs once, when they are
+allocated, and imported like VAAPI's; one goes back to the decoder when the
+renderer drops it.
+
+## VR viewer
+
+`oriel vr` finds the OpenXR runtime itself (`runtime.rs`; there is no Khronos
+loader on SteamOS) and has it create the Vulkan device that wgpu then uses.
+Each display is drawn into a swapchain only when a new frame has been
+decoded, and is shown as a quad layer, which the runtime samples once at the
+latest head position. Below them is an empty projection layer, where SteamVR
+shows the room (`ALPHA_BLEND`). The cursor, the menu and messages are quads
+too.
+
+Keyboards and mice are read from `/dev/input` on a thread of their own, which
+sends input to the host without waiting for the frame loop. They are grabbed
+while the session is focused. The pointer is the viewer's own: `desk.rs` moves
+it across the screens as they are placed in the room and sends the host
+absolute positions.
 
 ## Microphone
 
