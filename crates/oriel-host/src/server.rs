@@ -415,6 +415,10 @@ impl Host {
             virtual_display: capture::virtual_display_available(self.options.source),
         })
         .await?;
+        ctl.send(&HostMsg::Platform {
+            os: std::env::consts::OS.into(),
+        })
+        .await?;
 
         // Clients stream side by side; for what they share (a display's
         // resolution) the latest one wins.

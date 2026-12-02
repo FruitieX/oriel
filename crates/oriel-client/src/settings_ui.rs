@@ -769,17 +769,28 @@ fn video_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
             |h| &mut h.encoding,
             &CODER_CHOICES,
         );
-        rows.choice(
-            ui,
-            "Capture on the host",
-            "Windows hosts. Graphics Capture keeps the cursor out of the picture \
-             (Windows sometimes draws it in, e.g. with several monitors) but cannot \
-             show the lock screen; Desktop Duplication is used where it fails",
-            |c| c.capture.clone(),
-            |c, v| c.capture = v,
-            |h| &mut h.capture,
-            &CAPTURE_CHOICES,
-        );
+        // Only Windows hosts choose how to capture.
+        let platform = rows
+            .host
+            .and_then(|h| rows.config.hosts.get(h))
+            .and_then(|h| h.platform.as_deref());
+        if platform.is_none_or(|os| os == "windows") {
+            rows.choice(
+                ui,
+                if rows.host.is_some() {
+                    "Capture on the host"
+                } else {
+                    "Capture on Windows hosts"
+                },
+                "Graphics Capture keeps the cursor out of the picture (Windows \
+                 sometimes draws it in, e.g. with several monitors) but cannot show \
+                 the lock screen; Desktop Duplication is used where it fails",
+                |c| c.capture.clone(),
+                |c, v| c.capture = v,
+                |h| &mut h.capture,
+                &CAPTURE_CHOICES,
+            );
+        }
         rows.choice(
             ui,
             "Smoothness",

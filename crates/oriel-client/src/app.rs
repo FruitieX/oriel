@@ -764,6 +764,14 @@ impl Viewer {
                 self.request_redraw();
             }
             HostMsg::Health(health) => self.host_health = Some((health, Instant::now())),
+            // Remembered for the settings, which hide what does not apply.
+            HostMsg::Platform { os } => {
+                let prefs = self.config.host_mut(&self.options.target);
+                if prefs.platform.as_deref() != Some(os.as_str()) {
+                    prefs.platform = Some(os);
+                    self.config_dirty = true;
+                }
+            }
             HostMsg::Notice { text } => {
                 tracing::info!("host: {text}");
                 self.notices.push((text, Instant::now()));

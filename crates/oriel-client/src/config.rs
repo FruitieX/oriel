@@ -134,6 +134,9 @@ pub struct HostPrefs {
     pub virtual_display: Option<String>,
     /// For the "client" resolution: 0.1–1.
     pub resolution_scale: Option<f32>,
+    /// Not a setting: the host's operating system as it last said
+    /// (`HostMsg::Platform`), so settings for others can be hidden.
+    pub platform: Option<String>,
 }
 
 /// The settings in force for one host: its overrides over the defaults.

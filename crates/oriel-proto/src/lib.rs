@@ -23,7 +23,7 @@ pub const ALPN: &[u8] = b"oriel/1";
 /// when it only checks whether the host is up.
 pub const PROBE_REASON: &[u8] = b"probe";
 
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 pub const DEFAULT_PORT: u16 = 48600;
 /// Upper bound for a single control/input message.
 pub const MAX_MESSAGE_LEN: usize = 32 * 1024 * 1024;
@@ -291,6 +291,12 @@ pub enum HostMsg {
     },
     /// Once a second while streaming: how well the host keeps up.
     Health(HostHealth),
+    /// After `Welcome`: the host's operating system, as Rust names it
+    /// ("windows", "macos", "linux", "android"), for settings that apply to
+    /// some only.
+    Platform {
+        os: String,
+    },
 }
 
 /// What only the host can see about a stream's last second.
