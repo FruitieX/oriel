@@ -167,6 +167,8 @@ impl Decoder {
         height: u32,
         hardware: bool,
         _export_dmabuf: bool,
+        // Android clients do not ask for 4:4:4.
+        _full_chroma: bool,
     ) -> Result<Self> {
         Self::open(codec, width, height, hardware)
     }
