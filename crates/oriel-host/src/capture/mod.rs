@@ -42,6 +42,9 @@ pub struct Geometry {
     pub top: i32,
     pub width: u32,
     pub height: u32,
+    /// The GNOME session that shows it (its PipeWire node), which is the
+    /// one that takes positions on it; 0 elsewhere.
+    pub session: u32,
 }
 
 pub trait Capturer {
@@ -104,8 +107,21 @@ pub trait Capturer {
 pub enum Target {
     /// A physical display (`None`: the primary one).
     Display(Option<u32>),
-    /// A virtual monitor created for the client.
-    Virtual(oriel_proto::VirtualMode),
+    /// A virtual monitor created for the client. The number tells those of
+    /// one session apart: 0 for the main surface's, then one per added one.
+    Virtual(oriel_proto::VirtualMode, u32),
+}
+
+impl Target {
+    /// The virtual monitor that surface `surface` of a session streams.
+    pub fn for_surface(mode: oriel_proto::VirtualMode, surface: oriel_proto::SurfaceId) -> Self {
+        Target::Virtual(mode, surface.saturating_sub(oriel_proto::MAIN_SURFACE))
+    }
+}
+
+/// Whether this host can stream several displays at once.
+pub fn multiple_surfaces(source: SourceKind) -> bool {
+    source == SourceKind::TestPattern || !cfg!(target_os = "android")
 }
 
 /// Whether this host can create virtual monitors.
@@ -117,13 +133,16 @@ pub fn virtual_display_available(source: SourceKind) -> bool {
         SourceKind::Auto => sudovda::available(),
         #[cfg(target_os = "macos")]
         SourceKind::Auto => virtual_display::available(),
+        SourceKind::TestPattern => true,
+        #[allow(unreachable_patterns)]
         _ => false,
     }
 }
 
 /// A session's claim on the extra display's mode (see `claim_virtual`).
-/// Windows keeps one virtual monitor for all sessions: the newest claim
-/// sets its mode, and dropping a claim gives it back to the one before.
+/// Windows keeps one virtual monitor of each number for all sessions: the
+/// newest claim sets its mode, and dropping a claim gives it back to the one
+/// before.
 /// Elsewhere a virtual monitor belongs to one capture session, which opens
 /// it in its target's mode, so there are no claims.
 pub struct VirtualClaim {
@@ -148,13 +167,14 @@ impl VirtualClaim {
 pub fn claim_virtual(
     source: SourceKind,
     mode: oriel_proto::VirtualMode,
+    number: u32,
     resize: bool,
 ) -> Option<VirtualClaim> {
     #[cfg(windows)]
     if source == SourceKind::Auto {
-        return sudovda::claim(mode, resize).map(|inner| VirtualClaim { inner });
+        return sudovda::claim(mode, number, resize).map(|inner| VirtualClaim { inner });
     }
-    let _ = (source, mode, resize);
+    let _ = (source, mode, number, resize);
     None
 }
 
@@ -162,8 +182,8 @@ pub fn claim_virtual(
 /// Windows the virtual monitor is resized in place rather than recreated.
 pub fn same_target(from: Target, to: Target) -> bool {
     #[cfg(windows)]
-    if matches!((from, to), (Target::Virtual(_), Target::Virtual(_))) {
-        return true;
+    if let (Target::Virtual(_, a), Target::Virtual(_, b)) = (from, to) {
+        return a == b;
     }
     from == to
 }
@@ -187,7 +207,7 @@ pub fn list_displays(source: SourceKind) -> Vec<DisplayInfo> {
         SourceKind::Auto => crate::mac::list_displays(),
         #[cfg(target_os = "android")]
         SourceKind::Auto => android::display().into_iter().collect(),
-        _ => vec![test_pattern::display()],
+        _ => test_pattern::displays(),
     }
 }
 
@@ -271,11 +291,11 @@ pub fn open(
             (Target::Display(display), Method::GraphicsCapture) => {
                 Ok(Box::new(wgc::WgcCapturer::open(display)?))
             }
-            (Target::Virtual(mode), Method::Duplication) => Ok(Box::new(
-                dxgi::DxgiCapturer::open_virtual(sudovda::acquire(mode)?)?,
+            (Target::Virtual(mode, number), Method::Duplication) => Ok(Box::new(
+                dxgi::DxgiCapturer::open_virtual(sudovda::acquire(mode, number)?)?,
             )),
-            (Target::Virtual(mode), Method::GraphicsCapture) => Ok(Box::new(
-                wgc::WgcCapturer::open_virtual(sudovda::acquire(mode)?)?,
+            (Target::Virtual(mode, number), Method::GraphicsCapture) => Ok(Box::new(
+                wgc::WgcCapturer::open_virtual(sudovda::acquire(mode, number)?)?,
             )),
         },
         #[cfg(target_os = "linux")]
@@ -287,10 +307,10 @@ pub fn open(
         }
         #[cfg(target_os = "macos")]
         SourceKind::Auto => Ok(Box::new(macos::ScreenCapturer::open(target)?)),
-        _ => {
-            let _ = target;
-            Ok(Box::new(test_pattern::TestPattern::new(test.clone())))
-        }
+        _ => Ok(Box::new(test_pattern::TestPattern::new(
+            target,
+            test.clone(),
+        )?)),
     }
 }
 

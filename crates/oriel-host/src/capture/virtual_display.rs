@@ -50,7 +50,8 @@ unsafe impl Send for VirtualDisplay {}
 unsafe impl Sync for VirtualDisplay {}
 
 impl VirtualDisplay {
-    pub fn new(mode: VirtualMode) -> Result<Self> {
+    /// `number` tells the displays of one session apart.
+    pub fn new(mode: VirtualMode, number: u32) -> Result<Self> {
         let (w, h) = (mode.width, mode.height);
         let retina = w * h >= RETINA_PIXELS;
         let density = if retina { 2 } else { 1 };
@@ -59,7 +60,11 @@ impl VirtualDisplay {
         unsafe {
             let descriptor: Retained<AnyObject> =
                 msg_send![class(c"CGVirtualDisplayDescriptor")?, new];
-            let name = NSString::from_str("oriel");
+            let name = match number {
+                0 => "oriel".to_string(),
+                n => format!("oriel {}", n + 1),
+            };
+            let name = NSString::from_str(&name);
             let _: () = msg_send![&*descriptor, setName: &*name];
             let _: () = msg_send![&*descriptor, setMaxPixelsWide: w];
             let _: () = msg_send![&*descriptor, setMaxPixelsHigh: h];
@@ -71,9 +76,9 @@ impl VirtualDisplay {
             };
             let _: () = msg_send![&*descriptor, setSizeInMillimeters: size];
             // Fixed, so macOS remembers where the user arranged it.
-            let _: () = msg_send![&*descriptor, setVendorID: 0x6f72u32];
+            let _: () = msg_send![&*descriptor, setVendorID: mac::VIRTUAL_VENDOR];
             let _: () = msg_send![&*descriptor, setProductID: 0x6965u32];
-            let _: () = msg_send![&*descriptor, setSerialNum: 1u32];
+            let _: () = msg_send![&*descriptor, setSerialNum: 1 + number];
             let queue = DispatchQueue::new("org.fruitiex.oriel.display", DispatchQueueAttr::SERIAL);
             let queue = &*(&raw const *queue).cast::<AnyObject>();
             if msg_send![&*descriptor, respondsToSelector: sel!(setDispatchQueue:)] {

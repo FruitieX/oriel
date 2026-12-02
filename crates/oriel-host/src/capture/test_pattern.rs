@@ -1,22 +1,32 @@
 //! A synthetic source for developing and testing without a real desktop:
 //! an animated pattern that also draws the input it receives (pointer,
-//! clicks, keys). F9 toggles a "game has captured the mouse" state.
+//! clicks, keys). F9 toggles a "game has captured the mouse" state. There
+//! are two displays side by side, and as many virtual ones as asked for;
+//! each has its own colour.
 
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use oriel_proto::{CursorShape, DisplayInfo, keys};
 
-use super::{Capturer, Geometry, TestState};
+use super::{Capturer, Geometry, Target, TestState};
 use crate::cursor::{self, CursorPos};
 
 pub const WIDTH: u32 = 1920;
 pub const HEIGHT: u32 = 1080;
 const FPS: u32 = 60;
+const DISPLAYS: u32 = 2;
+/// Where the virtual displays start on the made-up desktop, and how far
+/// apart they are.
+const VIRTUAL_LEFT: i32 = 100_000;
+const VIRTUAL_STEP: i32 = 20_000;
 
 #[derive(Debug, Default)]
 pub struct State {
+    /// On the desktop, with every display on it.
     pub mouse: (i32, i32),
+    /// The display the mouse is on.
+    pub over: Geometry,
     pub buttons: u8,
     pub keys_down: Vec<u16>,
     pub captured: bool,
@@ -25,17 +35,20 @@ pub struct State {
 }
 
 impl State {
-    pub fn apply(&mut self, event: oriel_proto::InputEvent) {
+    /// `on` is the display a position is on.
+    pub fn apply(&mut self, event: oriel_proto::InputEvent, on: Geometry) {
         use oriel_proto::InputEvent::*;
         self.input_events += 1;
-        let clamp = |v: i32, max: u32| v.clamp(0, max as i32 - 1);
         match event {
-            MouseMove { x, y, .. } => self.mouse = (clamp(x, WIDTH), clamp(y, HEIGHT)),
+            MouseMove { x, y, .. } => {
+                self.over = on;
+                self.move_to(on.left + x, on.top + y);
+            }
             MouseMotion { dx, dy } => {
-                self.mouse = (
-                    clamp(self.mouse.0 + dx, WIDTH),
-                    clamp(self.mouse.1 + dy, HEIGHT),
-                )
+                if self.over.width == 0 {
+                    self.over = on;
+                }
+                self.move_to(self.mouse.0 + dx, self.mouse.1 + dy);
             }
             MouseButton { button, down } => {
                 let bit = 1 << button as u8;
@@ -66,22 +79,48 @@ impl State {
             KeysHeld { .. } => {}
         }
     }
+
+    /// The mouse is on this display (on the first until it has moved).
+    fn is_over(&self, display: Geometry) -> bool {
+        if self.over.width == 0 {
+            display.left == 0
+        } else {
+            self.over.left == display.left
+        }
+    }
+
+    fn move_to(&mut self, x: i32, y: i32) {
+        let clamp = |v: i32, from: i32, size: u32| v.clamp(from, from + size.max(1) as i32 - 1);
+        self.mouse = (
+            clamp(x, self.over.left, self.over.width),
+            clamp(y, self.over.top, self.over.height),
+        );
+    }
 }
 
-pub fn display() -> DisplayInfo {
-    DisplayInfo {
-        id: 0,
-        name: "Test pattern".into(),
-        width: WIDTH,
-        height: HEIGHT,
-        refresh_hz: FPS,
-        primary: true,
-        modes: Vec::new(),
-    }
+pub fn displays() -> Vec<DisplayInfo> {
+    (0..DISPLAYS)
+        .map(|id| DisplayInfo {
+            id,
+            name: if id == 0 {
+                "Test pattern".into()
+            } else {
+                format!("Test pattern {}", id + 1)
+            },
+            width: WIDTH,
+            height: HEIGHT,
+            refresh_hz: FPS,
+            primary: id == 0,
+            modes: Vec::new(),
+        })
+        .collect()
 }
 
 pub struct TestPattern {
     state: TestState,
+    geometry: Geometry,
+    /// Blue level, different on each display.
+    tint: u32,
     pixels: Vec<u32>,
     start: Instant,
     next: Instant,
@@ -89,20 +128,43 @@ pub struct TestPattern {
 }
 
 impl TestPattern {
-    pub fn new(state: TestState) -> Self {
-        Self {
+    pub fn new(target: Target, state: TestState) -> Result<Self> {
+        let (left, width, height, index) = match target {
+            Target::Display(id) => {
+                let id = id.unwrap_or(0);
+                if id >= DISPLAYS {
+                    bail!("no display {id}");
+                }
+                ((id * WIDTH) as i32, WIDTH, HEIGHT, id)
+            }
+            Target::Virtual(mode, number) => (
+                VIRTUAL_LEFT + number as i32 * VIRTUAL_STEP,
+                mode.width.clamp(64, 8192),
+                mode.height.clamp(64, 8192),
+                DISPLAYS + number,
+            ),
+        };
+        Ok(Self {
             state,
-            pixels: vec![0; (WIDTH * HEIGHT) as usize],
+            geometry: Geometry {
+                left,
+                top: 0,
+                width,
+                height,
+                session: 0,
+            },
+            tint: [0x60, 0xe0, 0x00, 0xa0, 0x30, 0xc0][index as usize % 6],
+            pixels: vec![0; (width * height) as usize],
             start: Instant::now(),
             next: Instant::now(),
             shape_sent: false,
-        }
+        })
     }
 
     fn render(&mut self) {
         let t = self.start.elapsed().as_secs_f32();
         let s = self.state.lock();
-        let (w, h) = (WIDTH as usize, HEIGHT as usize);
+        let (w, h) = (self.geometry.width as usize, self.geometry.height as usize);
         let shift = (t * 120.0) as usize;
         for y in 0..h {
             let row = &mut self.pixels[y * w..(y + 1) * w];
@@ -114,13 +176,17 @@ impl TestPattern {
                 } else {
                     0
                 };
-                *px = 0xFF00_0000 | ((r + grid).min(255) << 16) | ((g + grid).min(255) << 8) | 0x60;
+                *px = 0xFF00_0000
+                    | ((r + grid).min(255) << 16)
+                    | ((g + grid).min(255) << 8)
+                    | self.tint;
             }
         }
         // A bar sweeping once per second makes dropped frames visible.
         let bar_x = ((t.fract()) * w as f32) as usize;
         fill(
             &mut self.pixels,
+            w,
             bar_x.saturating_sub(8),
             0,
             16,
@@ -129,7 +195,7 @@ impl TestPattern {
         );
         // Pressed keys light up a row of squares.
         for (i, _) in s.keys_down.iter().enumerate() {
-            fill(&mut self.pixels, 40 + i * 50, 40, 40, 40, 0xFFFF_D000);
+            fill(&mut self.pixels, w, 40 + i * 50, 40, 40, 40, 0xFFFF_D000);
         }
         // Buttons: left/right/middle squares.
         for b in 0..3 {
@@ -138,15 +204,22 @@ impl TestPattern {
             } else {
                 0xFF30_3030
             };
-            fill(&mut self.pixels, 40 + b * 50, 100, 40, 40, color);
+            fill(&mut self.pixels, w, 40 + b * 50, 100, 40, 40, color);
         }
         if s.captured {
-            fill(&mut self.pixels, 40, 160, 190, 20, 0xFFFF_0000);
+            fill(&mut self.pixels, w, 40, 160, 190, 20, 0xFFFF_0000);
         }
         // Crosshair where the host thinks the pointer is.
-        let (mx, my) = (s.mouse.0 as usize, s.mouse.1 as usize);
+        if !s.is_over(self.geometry) {
+            return;
+        }
+        let (mx, my) = (
+            (s.mouse.0 - self.geometry.left) as usize,
+            (s.mouse.1 - self.geometry.top) as usize,
+        );
         fill(
             &mut self.pixels,
+            w,
             mx.saturating_sub(20),
             my,
             41,
@@ -155,6 +228,7 @@ impl TestPattern {
         );
         fill(
             &mut self.pixels,
+            w,
             mx,
             my.saturating_sub(20),
             1,
@@ -164,8 +238,8 @@ impl TestPattern {
     }
 }
 
-fn fill(px: &mut [u32], x: usize, y: usize, w: usize, h: usize, color: u32) {
-    let (fw, fh) = (WIDTH as usize, HEIGHT as usize);
+fn fill(px: &mut [u32], fw: usize, x: usize, y: usize, w: usize, h: usize, color: u32) {
+    let fh = px.len() / fw;
     for row in y.min(fh)..(y + h).min(fh) {
         let start = row * fw + x.min(fw);
         let end = row * fw + (x + w).min(fw);
@@ -175,16 +249,11 @@ fn fill(px: &mut [u32], x: usize, y: usize, w: usize, h: usize, color: u32) {
 
 impl Capturer for TestPattern {
     fn size(&self) -> (u32, u32) {
-        (WIDTH, HEIGHT)
+        (self.geometry.width, self.geometry.height)
     }
 
     fn geometry(&self) -> Geometry {
-        Geometry {
-            left: 0,
-            top: 0,
-            width: WIDTH,
-            height: HEIGHT,
-        }
+        self.geometry
     }
 
     fn next_frame(&mut self, timeout: Duration) -> Result<bool> {
@@ -206,16 +275,16 @@ impl Capturer for TestPattern {
         let bytes = unsafe {
             std::slice::from_raw_parts(self.pixels.as_ptr() as *const u8, self.pixels.len() * 4)
         };
-        Ok((bytes, WIDTH as usize * 4))
+        Ok((bytes, self.geometry.width as usize * 4))
     }
 
     fn cursor(&mut self) -> CursorPos {
         let s = self.state.lock();
         CursorPos {
-            visible: !s.captured,
+            visible: !s.captured && s.is_over(self.geometry),
             captured: s.captured,
-            x: s.mouse.0,
-            y: s.mouse.1,
+            x: s.mouse.0 - self.geometry.left,
+            y: s.mouse.1 - self.geometry.top,
         }
     }
 

@@ -8,8 +8,8 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyAllDisplayModes, CGDisplayCopyDisplayMode,
-    CGDisplayIsBuiltin, CGDisplayMode, CGError, CGGetActiveDisplayList, CGMainDisplayID,
-    CGPreflightPostEventAccess, CGRequestPostEventAccess,
+    CGDisplayIsBuiltin, CGDisplayMode, CGDisplayVendorNumber, CGError, CGGetActiveDisplayList,
+    CGMainDisplayID, CGPreflightPostEventAccess, CGRequestPostEventAccess,
     kCGDisplayShowDuplicateLowResolutionModes,
 };
 use oriel_proto::DisplayInfo;
@@ -171,6 +171,17 @@ pub fn displays() -> Vec<CGDirectDisplayID> {
     ids[..count as usize].to_vec()
 }
 
+/// The vendor oriel's virtual displays say they are from.
+pub const VIRTUAL_VENDOR: u32 = 0x6f72;
+
+/// The displays in the order clients know them by: oriel's virtual ones
+/// last, so that one that appears does not renumber the others.
+fn numbered() -> Vec<CGDirectDisplayID> {
+    let mut ids = displays();
+    ids.sort_by_key(|id| CGDisplayVendorNumber(*id) == VIRTUAL_VENDOR);
+    ids
+}
+
 /// Where the displays are on the desktop, in points.
 pub fn bounds() -> Vec<CGRect> {
     displays()
@@ -182,10 +193,9 @@ pub fn bounds() -> Vec<CGRect> {
 /// The display a client chose by its [`DisplayInfo::id`] (`None`: the main
 /// one).
 pub fn display(index: Option<u32>) -> Result<CGDirectDisplayID> {
-    let displays = displays();
     match index {
-        Some(i) => displays.get(i as usize).copied(),
-        None => displays.first().copied(),
+        Some(i) => numbered().get(i as usize).copied(),
+        None => displays().first().copied(),
     }
     .with_context(|| match index {
         Some(i) => format!("no display {i}"),
@@ -231,7 +241,7 @@ pub fn modes(id: CGDirectDisplayID) -> Vec<CFRetained<CGDisplayMode>> {
 
 pub fn list_displays() -> Vec<DisplayInfo> {
     let mut list = Vec::new();
-    for (i, id) in displays().into_iter().enumerate() {
+    for (i, id) in numbered().into_iter().enumerate() {
         let Ok((_, (width, height))) = layout(id) else {
             continue;
         };

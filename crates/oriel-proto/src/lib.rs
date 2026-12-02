@@ -11,7 +11,9 @@
 //!   ([`Datagram`]).
 //!
 //! Everything is encoded with postcard. Video is organised around
-//! *surfaces*: today a surface is a whole display, later also single windows.
+//! *surfaces*: each is a whole display. A stream starts with one,
+//! [`MAIN_SURFACE`]; the client can ask for more ([`ClientMsg::AddSurface`]),
+//! which share the connection, sound, clipboard and input.
 
 use serde::{Deserialize, Serialize};
 
@@ -23,12 +25,28 @@ pub const ALPN: &[u8] = b"oriel/1";
 /// when it only checks whether the host is up.
 pub const PROBE_REASON: &[u8] = b"probe";
 
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 pub const DEFAULT_PORT: u16 = 48600;
 /// Upper bound for a single control/input message.
 pub const MAX_MESSAGE_LEN: usize = 32 * 1024 * 1024;
 
 pub type SurfaceId = u32;
+
+/// The surface that [`ClientMsg::StartStream`] starts.
+pub const MAIN_SURFACE: SurfaceId = 1;
+/// Surface ids run from 1 to this: the most displays one session streams.
+pub const MAX_SURFACES: u32 = 4;
+/// Hosts from this protocol version on stream several displays at once.
+pub const MULTI_SURFACE_PROTOCOL: u32 = 19;
+
+/// What an added surface shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SurfaceSource {
+    /// A display of the host (its [`DisplayInfo::id`]).
+    Display(u32),
+    /// A virtual monitor of the surface's own, gone when the surface is.
+    Virtual(VirtualMode),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Codec {
@@ -221,6 +239,22 @@ pub enum ClientMsg {
     /// How readily automatic bitrate takes delay and loss for congestion.
     SetRateSensitivity {
         sensitivity: RateSensitivity,
+    },
+    /// Stream another display as well, as surface `id` (2 to
+    /// [`MAX_SURFACES`]); an id in use switches to `source`. The stream
+    /// settings apply to it like to the main surface. Answered by
+    /// `SurfaceStarted`, or `SurfaceEnded` when it cannot be shown.
+    AddSurface {
+        id: SurfaceId,
+        source: SurfaceSource,
+    },
+    /// Stop streaming an added surface.
+    RemoveSurface {
+        id: SurfaceId,
+    },
+    /// `RequestKeyframe` for an added surface.
+    RequestSurfaceKeyframe {
+        id: SurfaceId,
     },
 }
 

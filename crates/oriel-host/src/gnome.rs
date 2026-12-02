@@ -18,8 +18,8 @@ use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant, proxy};
 
 use crate::capture::{Geometry, Target};
 
-/// The running session and what it captures.
-static CURRENT: Mutex<Option<(Target, Weak<GnomeSession>)>> = Mutex::new(None);
+/// The running sessions and what they capture, oldest first.
+static SESSIONS: Mutex<Vec<(Target, Weak<GnomeSession>)>> = Mutex::new(Vec::new());
 
 #[proxy(
     interface = "org.gnome.Mutter.RemoteDesktop",
@@ -158,25 +158,36 @@ impl GnomeSession {
     }
 
     /// The shared session for `target`, created on first use. Asking for
-    /// `Display(None)` reuses whatever session is running.
+    /// `Display(None)` reuses whatever session is running (other than for
+    /// an added surface).
     pub fn shared(target: Target) -> Result<Arc<Self>> {
-        let mut current = CURRENT.lock();
-        if let Some((t, weak)) = current.as_ref()
-            && (target == Target::Display(None) || *t == target)
-            && let Some(s) = weak.upgrade()
-        {
+        let mut sessions = SESSIONS.lock();
+        sessions.retain(|(_, s)| s.strong_count() > 0);
+        let exact = sessions.iter().find(|(t, _)| *t == target);
+        let any = || {
+            (target == Target::Display(None))
+                .then(|| {
+                    sessions
+                        .iter()
+                        .rfind(|(t, _)| !matches!(t, Target::Virtual(_, 1..)))
+                })
+                .flatten()
+        };
+        if let Some(s) = exact.or_else(any).and_then(|(_, s)| s.upgrade()) {
             return Ok(s);
         }
-        // The old session (another display) ends when its users drop it.
-        *current = None;
         let session = Arc::new(Self::start(target)?);
-        *current = Some((target, Arc::downgrade(&session)));
+        sessions.push((target, Arc::downgrade(&session)));
         Ok(session)
     }
 
-    /// The running session, if any.
-    pub fn current() -> Option<Arc<Self>> {
-        CURRENT.lock().as_ref()?.1.upgrade()
+    /// The running session with this PipeWire node.
+    pub fn with_node(node: u32) -> Option<Arc<Self>> {
+        SESSIONS
+            .lock()
+            .iter()
+            .filter_map(|(_, s)| s.upgrade())
+            .find(|s| s.node_id == node)
     }
 
     fn start(target: Target) -> Result<Self> {
@@ -210,7 +221,7 @@ impl GnomeSession {
             let sc_session = ScreenCastSessionProxy::builder(&conn).path(sc_path).build().await?;
             // cursor-mode 2: the cursor travels as stream metadata.
             let stream_path = match target {
-                Target::Virtual(mode) => {
+                Target::Virtual(mode, _) => {
                     // A platform monitor behaves like a real one (it can be
                     // arranged and holds windows).
                     tracing::info!(?mode, "creating a virtual monitor");
@@ -241,7 +252,7 @@ impl GnomeSession {
                 .node_id;
             let params = stream.parameters().await.unwrap_or_default();
             let fallback = match target {
-                Target::Virtual(m) => (0, 0, m.width as i32, m.height as i32),
+                Target::Virtual(m, _) => (0, 0, m.width as i32, m.height as i32),
                 Target::Display(_) => (monitor.x, monitor.y, monitor.width as i32, monitor.height as i32),
             };
             let (left, top) = pair(&params, "position").unwrap_or((fallback.0, fallback.1));
@@ -252,6 +263,7 @@ impl GnomeSession {
                 top,
                 width: width as u32,
                 height: height as u32,
+                session: node_id,
             };
             anyhow::Ok((
                 rd_session.clone(),
@@ -366,7 +378,8 @@ async fn monitors(conn: &Connection) -> Result<Vec<MonitorInfo>> {
             });
         }
     }
-    out.sort_by_key(|m| !m.primary);
+    // Virtual monitors last, so one that appears does not renumber the rest.
+    out.sort_by_key(|m| (!m.primary, m.connector.starts_with("Meta-")));
     if out.is_empty() {
         bail!("Mutter reports no active monitors");
     }
