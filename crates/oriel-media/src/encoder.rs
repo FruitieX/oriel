@@ -23,6 +23,9 @@ pub enum HwDevice {
     /// before passing it in.
     #[cfg(windows)]
     D3D11(*mut c_void),
+    /// Frames are DMA-BUFs in one of [`crate::dmabuf_modifiers`]' layouts.
+    #[cfg(target_os = "linux")]
+    Dmabuf,
 }
 
 unsafe impl Send for HwDevice {}
@@ -53,6 +56,9 @@ pub enum EncoderInput<'a> {
     D3D11 {
         copy: &'a mut dyn FnMut(*mut c_void, u32) -> Result<()>,
     },
+    /// Zero-copy input: a captured frame in GPU memory.
+    #[cfg(target_os = "linux")]
+    Dmabuf(&'a crate::CapturedDmabuf),
 }
 
 #[derive(Debug)]
@@ -152,6 +158,9 @@ enum InputPath {
     /// Copy into a pooled D3D11 texture on the GPU.
     #[cfg(windows)]
     D3D11 { frames: *mut ff::AVBufferRef },
+    /// Import into VAAPI and convert to NV12 there.
+    #[cfg(target_os = "linux")]
+    Dmabuf(crate::dmabuf::Nv12Converter),
 }
 
 struct FfEncoder {
@@ -167,6 +176,23 @@ struct FfEncoder {
 }
 
 unsafe impl Send for FfEncoder {}
+
+/// When this process last closed a VAAPI H.264 encoder.
+#[cfg(target_os = "linux")]
+static H264_VAAPI_CLOSED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Mesa's AMD driver keeps freed buffers for reuse for half a second, and an
+/// HEVC encoder that gets an H.264 encoder's hangs the GPU's video engine
+/// on its second frame (Mesa 26.1, Radeon 780M); Mesa then aborts the
+/// process. Only this order is affected: wait until the buffers are gone.
+#[cfg(target_os = "linux")]
+fn settle_after_h264() {
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(800);
+    let closed = *H264_VAAPI_CLOSED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(wait) = closed.and_then(|at| SETTLE.checked_sub(at.elapsed())) {
+        std::thread::sleep(wait);
+    }
+}
 
 /// Encoders that take 4:4:4 here. Hardware encoders without it are still
 /// preferred over a software one with it.
@@ -241,6 +267,8 @@ impl FfEncoder {
             InputPath::Sws { .. } | InputPath::Upload { .. } => true,
             #[cfg(windows)]
             InputPath::D3D11 { .. } => false,
+            #[cfg(target_os = "linux")]
+            InputPath::Dmabuf(_) => false,
         }
     }
 
@@ -249,6 +277,10 @@ impl FfEncoder {
         let codec = unsafe { ff::avcodec_find_encoder_by_name(cname.as_ptr()) };
         if codec.is_null() {
             bail!("not built into FFmpeg");
+        }
+        #[cfg(target_os = "linux")]
+        if name == "hevc_vaapi" {
+            settle_after_h264();
         }
         let mut enc = FfEncoder {
             ctx: unsafe { ff::avcodec_alloc_context3(codec) },
@@ -310,6 +342,8 @@ impl FfEncoder {
             (Kind::Nvenc | Kind::Amf, HwDevice::D3D11(device)) => unsafe {
                 enc.setup_d3d11(device, w, h)?
             },
+            #[cfg(target_os = "linux")]
+            (Kind::Vaapi, HwDevice::Dmabuf) => unsafe { enc.setup_dmabuf(w, h)? },
             (Kind::Vaapi, _) => unsafe { enc.setup_vaapi(w, h)? },
             _ => unsafe { enc.setup_sws(sw_format, w, h)? },
         }
@@ -398,8 +432,25 @@ impl FfEncoder {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    unsafe fn setup_dmabuf(&mut self, w: c_int, h: c_int) -> Result<()> {
+        unsafe {
+            self.device = crate::dmabuf::vaapi_device()?;
+            let converter = crate::dmabuf::Nv12Converter::new(self.device, w, h)?;
+            (*self.ctx).pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_VAAPI;
+            (*self.ctx).hw_frames_ctx = ff::av_buffer_ref(converter.output_frames());
+            self.input = InputPath::Dmabuf(converter);
+        }
+        Ok(())
+    }
+
     unsafe fn setup_vaapi(&mut self, w: c_int, h: c_int) -> Result<()> {
         unsafe {
+            #[cfg(target_os = "linux")]
+            {
+                self.device = crate::dmabuf::vaapi_device()?;
+            }
+            #[cfg(not(target_os = "linux"))]
             check(
                 ff::av_hwdevice_ctx_create(
                     &mut self.device,
@@ -509,7 +560,11 @@ impl FfEncoder {
                     }
                     hw
                 }
-                #[cfg(windows)]
+                #[cfg(target_os = "linux")]
+                (InputPath::Dmabuf(converter), EncoderInput::Dmabuf(buf)) => {
+                    converter.convert(buf, pts)?
+                }
+                #[cfg(any(windows, target_os = "linux"))]
                 _ => bail!("encoder {} got the wrong kind of input", self.name),
             };
             let _ = (w, h);
@@ -578,10 +633,17 @@ impl Drop for FfEncoder {
                 }
                 #[cfg(windows)]
                 InputPath::D3D11 { frames } => ff::av_buffer_unref(frames),
+                // Dropped with `self.input`, which holds its own references.
+                #[cfg(target_os = "linux")]
+                InputPath::Dmabuf(_) => {}
             }
             ff::avcodec_free_context(&mut self.ctx);
             ff::av_packet_free(&mut self.pkt);
             ff::av_buffer_unref(&mut self.device);
+        }
+        #[cfg(target_os = "linux")]
+        if self.name == "h264_vaapi" {
+            *H264_VAAPI_CLOSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
     }
 }
@@ -596,7 +658,11 @@ unsafe fn com_add_ref(object: *mut c_void) {
     }
 }
 
-unsafe fn alloc_frame(format: ff::AVPixelFormat, w: c_int, h: c_int) -> Result<*mut ff::AVFrame> {
+pub(crate) unsafe fn alloc_frame(
+    format: ff::AVPixelFormat,
+    w: c_int,
+    h: c_int,
+) -> Result<*mut ff::AVFrame> {
     unsafe {
         let mut frame = ff::av_frame_alloc();
         if frame.is_null() {
@@ -618,7 +684,7 @@ unsafe fn alloc_frame(format: ff::AVPixelFormat, w: c_int, h: c_int) -> Result<*
     }
 }
 
-unsafe fn hw_frames(
+pub(crate) unsafe fn hw_frames(
     device: *mut ff::AVBufferRef,
     format: ff::AVPixelFormat,
     sw_format: ff::AVPixelFormat,
@@ -737,6 +803,29 @@ impl Encoder {
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            if matches!(config.device, HwDevice::Dmabuf) {
+                match crate::pyrowave::PyroEncoder::new_dmabuf(
+                    config.width,
+                    config.height,
+                    config.fps,
+                    config.bitrate_kbps,
+                ) {
+                    Ok(enc) => {
+                        tracing::info!(
+                            width = config.width,
+                            height = config.height,
+                            kbps = config.bitrate_kbps,
+                            zero_copy = true,
+                            "opened PyroWave encoder"
+                        );
+                        return Ok(Self(EncoderInner::Pyro(enc)));
+                    }
+                    Err(e) => {
+                        tracing::warn!("PyroWave zero-copy unavailable, using CPU input: {e:#}")
+                    }
+                }
+            }
             let enc = crate::pyrowave::PyroEncoder::new(
                 config.width,
                 config.height,
@@ -785,10 +874,7 @@ impl Encoder {
     pub fn wants_cpu_input(&self) -> bool {
         match &self.0 {
             EncoderInner::Ff(e) => e.wants_cpu_input(),
-            #[cfg(windows)]
             EncoderInner::Pyro(e) => !e.is_zero_copy(),
-            #[cfg(not(windows))]
-            EncoderInner::Pyro(_) => true,
         }
     }
 
@@ -805,6 +891,8 @@ impl Encoder {
                 EncoderInput::Bgra { data, stride } => e.encode_bgra(data, stride).map(Some),
                 #[cfg(windows)]
                 EncoderInput::D3D11 { copy } => e.encode_d3d11(copy).map(Some),
+                #[cfg(target_os = "linux")]
+                EncoderInput::Dmabuf(buf) => e.encode_dmabuf(buf).map(Some),
             },
         }
     }

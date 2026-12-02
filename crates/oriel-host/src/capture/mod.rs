@@ -71,6 +71,18 @@ pub trait Capturer {
         anyhow::bail!("capture source has no GPU frames")
     }
 
+    /// The latest image in GPU memory, ready to be read.
+    #[cfg(target_os = "linux")]
+    fn dmabuf(&mut self) -> Result<&oriel_media::CapturedDmabuf> {
+        anyhow::bail!("capture source has no GPU frames")
+    }
+
+    /// The encoder keeps failing on this capturer's GPU frames. True if
+    /// reopening it gives frames it may have more luck with.
+    fn gpu_frames_failed(&mut self) -> bool {
+        false
+    }
+
     fn cursor(&mut self) -> CursorPos;
 
     /// A new cursor image, if it changed since the last call.

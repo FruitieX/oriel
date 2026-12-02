@@ -1,7 +1,8 @@
 //! Video encoding and decoding on top of FFmpeg (raw `ffmpeg-sys-next`).
 //!
-//! The encoder takes either CPU BGRA frames or, on Windows, D3D11 textures
-//! (zero-copy into NVENC/AMF). The decoder prefers the platform's hardware
+//! The encoder takes either CPU BGRA frames or, without a copy, the
+//! platform's GPU frames: D3D11 textures on Windows (NVENC, AMF) and DMA-BUFs
+//! on Linux (VAAPI). The decoder prefers the platform's hardware
 //! decoder and hands out CPU-side YUV frames. Android has no FFmpeg: it
 //! decodes with MediaCodec (see `android`) and cannot encode.
 
@@ -13,6 +14,8 @@ pub use formats::{ColorMatrix, PlaneFormat};
 
 #[cfg(not(target_os = "android"))]
 mod decoder;
+#[cfg(target_os = "linux")]
+mod dmabuf;
 #[cfg(not(target_os = "android"))]
 mod encoder;
 #[cfg(not(target_os = "android"))]
@@ -24,6 +27,8 @@ mod util;
 pub use decoder::{DecodedFrame, Decoder, Frame};
 #[cfg(target_os = "linux")]
 pub use decoder::{DmabufFrame, DmabufPlane};
+#[cfg(target_os = "linux")]
+pub use dmabuf::{CapturedDmabuf, DmabufReader, dmabuf_modifiers};
 #[cfg(not(target_os = "android"))]
 pub use encoder::{
     EncodedFrame, Encoder, EncoderConfig, EncoderInput, HwDevice, available_codecs,

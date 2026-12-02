@@ -896,6 +896,12 @@ impl Pipeline {
             } else {
                 next_due + interval
             };
+            if !dirty {
+                // The same image again (refresh, keyframe request). Its old
+                // capture time would read as a network delay to the client,
+                // and automatic bitrate would cut whenever the screen stops.
+                capture_time = now;
+            }
             let result = if enc.wants_cpu_input() {
                 match cap.cpu_frame() {
                     Ok((data, stride)) => {
@@ -916,13 +922,18 @@ impl Pipeline {
                         force_key,
                     )
                 }
+                #[cfg(target_os = "linux")]
+                {
+                    cap.dmabuf()
+                        .and_then(|buf| enc.encode(EncoderInput::Dmabuf(buf), force_key))
+                }
                 // The phone's screen share encodes itself.
                 #[cfg(target_os = "android")]
                 {
                     enc.encode(EncoderInput::Prepared, force_key)
                 }
-                #[cfg(not(any(windows, target_os = "android")))]
-                unreachable!("only D3D11 encoders take GPU input")
+                #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+                unreachable!("no encoder takes GPU input here")
             };
             match result {
                 Ok(Some(out)) => {
@@ -958,6 +969,10 @@ impl Pipeline {
                     encode_errors += 1;
                     tracing::warn!("encode failed: {e:#}");
                     if encode_errors >= 3 {
+                        if !enc.wants_cpu_input() && cap.gpu_frames_failed() {
+                            tracing::warn!("capturing through the CPU from now on");
+                            return Ok(Flow::Continue);
+                        }
                         let (new, _) = self.open_encoder(cap, self.video_kbps(*bitrate))?;
                         *enc = new;
                         force_key = true;

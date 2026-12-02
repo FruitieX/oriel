@@ -144,6 +144,12 @@ Read [docs/architecture.md](docs/architecture.md) first.
   `nix shell nixpkgs#gnome-shell nixpkgs#pipewire nixpkgs#wireplumber
   nixpkgs#dbus -c dbus-run-session -- <script>` (tools from the dev shell
   mismatch Mutter: "Could not connect: Invalid argument").
+- Something must change on that desktop to measure anything: `vkcube --wsi
+  wayland --present_mode 2` (in the dev shell) works. Kill it afterwards;
+  when its compositor goes it spins at 100% CPU and skews later runs.
+- VAAPI hangs are per process: `journalctl -k | grep amdgpu` names the ring
+  and process. See `settle_after_h264` in `oriel-media/src/encoder.rs` for
+  the known one.
 - Gamepads: the uinput tests (`gamepad` in oriel-host and oriel-client)
   need write access to `/dev/uinput` and skip without it. The owner's
   workstation has none; run the test binaries as root on a machine that does.

@@ -70,12 +70,24 @@ effectively infinite GOP; keyframes come at stream start and on request
 Mutter's own D-Bus API (`org.gnome.Mutter.RemoteDesktop` + `ScreenCast`, as
 used by gnome-remote-desktop) gives a screen cast of a monitor linked to an
 input session, with no permission dialog. One session is shared by the
-capturer and the injector. Frames arrive over PipeWire as BGRx in shared
-memory with the cursor as `SPA_META_Cursor` metadata (client-side cursor);
+capturer and the injector. Frames arrive over PipeWire as BGRx, with the
+cursor as `SPA_META_Cursor` metadata (client-side cursor);
 input goes through `Notify*` calls with evdev key and button codes. System
 sound is a PipeWire capture of the default sink, or of the sink the client
 chose (`target.object`). Other desktops would use
 xdg-desktop-portal (ScreenCast + RemoteDesktop) behind the same interfaces.
+
+Frames stay on the GPU where they can: the stream offers DMA-BUFs in the
+layouts (format modifiers) that `oriel-media/src/dmabuf.rs` found to work.
+VAAPI cannot list those, so it takes Vulkan's list for the GPU and sends a
+small test image in each layout through VAAPI, once per process (about
+150 ms). VAAPI then imports each captured buffer, converts it to NV12 and
+encodes it; PyroWave samples the buffer in its Vulkan device. A buffer goes
+back to Mutter when the next frame has replaced it and nothing encodes from
+it any more. Without VAAPI and Vulkan on the same GPU (NVIDIA, software
+rendering), or with `ORIEL_NO_ZERO_COPY=1`, frames come in shared memory
+and are converted on the CPU, as before. `ORIEL_RENDER_NODE` picks another
+GPU than the first one with a VAAPI driver.
 
 Virtual monitors (the client as an extra display) use `RecordVirtual` with
 `is-platform`, so the monitor behaves like a real one. Mutter sizes it from

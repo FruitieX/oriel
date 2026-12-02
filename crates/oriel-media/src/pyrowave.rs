@@ -296,7 +296,7 @@ impl Device {
 #[cfg(not(target_os = "macos"))]
 impl Device {
     /// A device on the GPU with these Vulkan device and driver UUIDs.
-    fn on_uuid(device_uuid: [u8; 16], driver_uuid: [u8; 16]) -> Result<Self> {
+    fn on_uuid(device_uuid: [u8; 16], driver_uuid: [u8; 16], priority: i32) -> Result<Self> {
         let api = api()?;
         let mut device = ptr::null_mut();
         let r = unsafe {
@@ -306,11 +306,11 @@ impl Device {
                 &device_uuid,
                 &driver_uuid,
                 ptr::null(),
-                gpu::QUEUE_GLOBAL_PRIORITY_MEDIUM,
+                priority,
                 &mut device,
             )
         };
-        pw(r, "create a PyroWave device on the display GPU")?;
+        pw(r, "create a PyroWave device on this GPU")?;
         Ok(Self(device))
     }
 }
@@ -375,6 +375,9 @@ pub struct PyroEncoder {
     /// Zero-copy input from a shared D3D11 texture.
     #[cfg(windows)]
     gpu: Option<d3d11::GpuInput>,
+    /// Zero-copy input from DMA-BUFs.
+    #[cfg(target_os = "linux")]
+    gpu: Option<dmabuf::GpuInput>,
     _device: Device,
     sws: *mut ff::SwsContext,
     frame: *mut ff::AVFrame,
@@ -406,7 +409,7 @@ impl PyroEncoder {
         )?;
         let mut enc = Self {
             encoder,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             gpu: None,
             _device: device,
             sws: ptr::null_mut(),
@@ -440,6 +443,14 @@ impl PyroEncoder {
         Ok(enc)
     }
 
+    /// Whether frames are passed in GPU memory.
+    pub fn is_zero_copy(&self) -> bool {
+        #[cfg(any(windows, target_os = "linux"))]
+        return self.gpu.is_some();
+        #[cfg(not(any(windows, target_os = "linux")))]
+        false
+    }
+
     pub fn set_bitrate(&mut self, kbps: u32) {
         self.max_bytes = (kbps as usize * 1000 / 8 / self.fps as usize).max(16 * 1024);
         self.bitstream.resize(self.max_bytes + 64 * 1024, 0);
@@ -448,6 +459,9 @@ impl PyroEncoder {
     pub fn encode_bgra(&mut self, data: &[u8], stride: usize) -> Result<EncodedFrame> {
         let started = Instant::now();
         let api = api()?;
+        if self.frame.is_null() {
+            bail!("this PyroWave encoder takes GPU frames only");
+        }
         unsafe {
             let h = (*self.frame).height;
             if data.len() < stride * h as usize {
@@ -514,7 +528,7 @@ impl PyroEncoder {
 
 impl Drop for PyroEncoder {
     fn drop(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         drop(self.gpu.take());
         unsafe {
             if let Ok(api) = api() {
@@ -601,7 +615,7 @@ impl PyroDecoder {
         driver_uuid: [u8; 16],
     ) -> Result<Self> {
         let api = api()?;
-        let device = Device::on_uuid(device_uuid, driver_uuid)?;
+        let device = Device::on_uuid(device_uuid, driver_uuid, gpu::QUEUE_GLOBAL_PRIORITY_MEDIUM)?;
         let mut decoder = ptr::null_mut();
         let info = DecoderCreateInfo {
             device: device.0,
@@ -906,6 +920,231 @@ mod gpu {
     }
 }
 
+/// Convert an imported BGRA image to YUV and encode it, once `acquire` has
+/// signalled (a null semaphore: right away).
+#[cfg(any(windows, target_os = "linux"))]
+fn encode_image(
+    encoder: Handle,
+    image: Handle,
+    acquire: gpu::SyncPoint,
+    rate: &RateControl,
+) -> Result<()> {
+    let api = api()?;
+    let refs = [gpu::ExternalRef {
+        image,
+        queue_family_index: gpu::QUEUE_FAMILY_EXTERNAL,
+    }];
+    let acquire = gpu::SyncOp {
+        images: refs.as_ptr(),
+        num_images: 1,
+        sync: acquire,
+    };
+    // Released when the encoder is done; packetizing waits for that before
+    // the next frame is drawn.
+    let release = gpu::SyncOp {
+        images: refs.as_ptr(),
+        num_images: 1,
+        sync: gpu::SyncPoint {
+            semaphore: 0,
+            value: 0,
+        },
+    };
+    let mut view = gpu::ImageView::default();
+    // SAFETY: live PyroWave objects, and structures that outlive the calls.
+    unsafe {
+        pw(
+            (api.image_get_image_view)(image, gpu::ASPECT_COLOR, gpu::USAGE_SAMPLED, &mut view),
+            "PyroWave image view",
+        )?;
+        let info = gpu::ScaledEncodeInfo {
+            view,
+            input_color_space: gpu::COLOR_SPACE_SRGB_NONLINEAR,
+            output_color_space: gpu::COLOR_SPACE_SRGB_NONLINEAR,
+            intermediate_plane_format: gpu::FORMAT_R8_UNORM,
+            ycbcr_chroma_midpoint: 0.5,
+            // Same size in and out: no filtering needed.
+            force_linear_filtering: true,
+            skip_dither: false,
+            crop_rect: ptr::null(),
+            ycbcr_range: 0, // full range, BT.709
+            ycbcr_range_bit_depth: 0,
+        };
+        pw(
+            (api.encoder_encode_gpu_scaled)(encoder, &acquire, &release, &info, rate),
+            "PyroWave GPU encode",
+        )
+    }
+}
+
+/// Linux zero-copy input: captured DMA-BUFs are imported into PyroWave's
+/// Vulkan device, which samples them directly.
+#[cfg(target_os = "linux")]
+mod dmabuf {
+    use std::{ffi::c_void, os::fd::IntoRawFd, ptr};
+
+    use anyhow::Result;
+    use ash::vk;
+
+    use super::{Handle, api, gpu, pw};
+    use crate::CapturedDmabuf;
+
+    /// Imported images kept: more than a compositor's buffer pool.
+    const CACHED: usize = 16;
+
+    pub struct GpuInput {
+        device: Handle,
+        size: (u32, u32),
+        /// By [`CapturedDmabuf::id`], most recently used last.
+        images: Vec<(u64, Handle)>,
+    }
+
+    impl GpuInput {
+        pub fn new(device: Handle, size: (u32, u32)) -> Self {
+            Self {
+                device,
+                size,
+                images: Vec::new(),
+            }
+        }
+
+        pub fn encode(
+            &mut self,
+            encoder: Handle,
+            buf: &CapturedDmabuf,
+            rate: &super::RateControl,
+        ) -> Result<()> {
+            // The caller has waited for the compositor (`wait_rendered`).
+            let ready = gpu::SyncPoint {
+                semaphore: 0,
+                value: 0,
+            };
+            super::encode_image(encoder, self.image(buf)?, ready, rate)
+        }
+
+        fn image(&mut self, buf: &CapturedDmabuf) -> Result<Handle> {
+            if let Some(i) = self.images.iter().position(|(id, _)| *id == buf.id) {
+                let entry = self.images.remove(i);
+                self.images.push(entry);
+                return Ok(entry.1);
+            }
+            if (buf.width, buf.height) != self.size {
+                anyhow::bail!("captured frame changed size");
+            }
+            let image = import(self.device, buf)?;
+            if self.images.len() >= CACHED {
+                let (_, old) = self.images.remove(0);
+                unsafe { (api()?.image_destroy)(old) };
+            }
+            self.images.push((buf.id, image));
+            Ok(image)
+        }
+    }
+
+    fn import(device: Handle, buf: &CapturedDmabuf) -> Result<Handle> {
+        let planes = [vk::SubresourceLayout {
+            offset: buf.offset as u64,
+            row_pitch: buf.stride as u64,
+            ..Default::default()
+        }];
+        let mut layout = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+            .drm_format_modifier(buf.modifier)
+            .plane_layouts(&planes);
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::B8G8R8A8_UNORM)
+            .extent(vk::Extent3D {
+                width: buf.width,
+                height: buf.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .push_next(&mut layout);
+        let info = gpu::ImageCreateInfo {
+            device,
+            // PyroWave takes ownership of the duplicate.
+            external_handle: buf.fd.try_clone()?.into_raw_fd() as usize,
+            handle_type: vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT.as_raw(),
+            image_create_info: ptr::from_ref(&image_info).cast(),
+        };
+        let mut image: *mut c_void = ptr::null_mut();
+        // SAFETY: the structures outlive the call.
+        pw(
+            unsafe { (api()?.image_create)(&info, &mut image) },
+            "import a captured frame into PyroWave",
+        )?;
+        Ok(image)
+    }
+
+    impl Drop for GpuInput {
+        fn drop(&mut self) {
+            if let Ok(api) = api() {
+                for (_, image) in self.images.drain(..) {
+                    unsafe { (api.image_destroy)(image) };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PyroEncoder {
+    /// Zero-copy encoder for captured DMA-BUFs.
+    pub fn new_dmabuf(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            bail!("PyroWave 4:2:0 needs an even size ({width}x{height})");
+        }
+        let api = api()?;
+        let (device_uuid, driver_uuid) = crate::dmabuf::gpu_uuids()?;
+        // HIGH priority: encoding does not wait behind a game's rendering.
+        // It can need privileges, so fall back to normal.
+        let device = Device::on_uuid(device_uuid, driver_uuid, gpu::QUEUE_GLOBAL_PRIORITY_HIGH)
+            .or_else(|_| {
+                Device::on_uuid(device_uuid, driver_uuid, gpu::QUEUE_GLOBAL_PRIORITY_MEDIUM)
+            })?;
+        let mut encoder = ptr::null_mut();
+        let info = CreateInfo {
+            device: device.0,
+            width: width as c_int,
+            height: height as c_int,
+            chroma: CHROMA_420,
+        };
+        pw(
+            unsafe { (api.encoder_create)(&info, &mut encoder) },
+            "create PyroWave encoder",
+        )?;
+        let mut enc = Self {
+            encoder,
+            gpu: Some(dmabuf::GpuInput::new(device.0, (width, height))),
+            _device: device,
+            sws: ptr::null_mut(),
+            frame: ptr::null_mut(),
+            max_bytes: 0,
+            fps: fps.max(1),
+            bitstream: Vec::new(),
+            packets: Vec::new(),
+        };
+        enc.set_bitrate(bitrate_kbps);
+        Ok(enc)
+    }
+
+    pub fn encode_dmabuf(&mut self, buf: &crate::CapturedDmabuf) -> Result<EncodedFrame> {
+        let started = Instant::now();
+        let rate = RateControl {
+            maximum_bitstream_size: self.max_bytes,
+        };
+        self.gpu
+            .as_mut()
+            .ok_or_else(|| anyhow!("not a DMA-BUF encoder"))?
+            .encode(self.encoder, buf, &rate)?;
+        self.finish(started)
+    }
+}
+
 /// Windows zero-copy input: the captured frame is copied (on the GPU) into
 /// a texture shared with PyroWave's Vulkan device, which converts and
 /// encodes it without touching the CPU.
@@ -1058,55 +1297,11 @@ mod d3d11 {
                 self.fence_value += 1;
                 self.context.Signal(&self.fence, self.fence_value)?;
                 self.context.Flush();
-                let refs = [gpu::ExternalRef {
-                    image: self.image,
-                    queue_family_index: gpu::QUEUE_FAMILY_EXTERNAL,
-                }];
-                let acquire = gpu::SyncOp {
-                    images: refs.as_ptr(),
-                    num_images: 1,
-                    sync: gpu::SyncPoint {
-                        semaphore: (api.sync_object_get_semaphore)(self.sync),
-                        value: self.fence_value,
-                    },
+                let sync = gpu::SyncPoint {
+                    semaphore: (api.sync_object_get_semaphore)(self.sync),
+                    value: self.fence_value,
                 };
-                // Released when the encoder is done; packetizing waits for
-                // that before the next frame is copied in.
-                let release = gpu::SyncOp {
-                    images: refs.as_ptr(),
-                    num_images: 1,
-                    sync: gpu::SyncPoint {
-                        semaphore: 0,
-                        value: 0,
-                    },
-                };
-                let mut view = gpu::ImageView::default();
-                pw(
-                    (api.image_get_image_view)(
-                        self.image,
-                        gpu::ASPECT_COLOR,
-                        gpu::USAGE_SAMPLED,
-                        &mut view,
-                    ),
-                    "PyroWave image view",
-                )?;
-                let info = gpu::ScaledEncodeInfo {
-                    view,
-                    input_color_space: gpu::COLOR_SPACE_SRGB_NONLINEAR,
-                    output_color_space: gpu::COLOR_SPACE_SRGB_NONLINEAR,
-                    intermediate_plane_format: gpu::FORMAT_R8_UNORM,
-                    ycbcr_chroma_midpoint: 0.5,
-                    // Same size in and out: no filtering needed.
-                    force_linear_filtering: true,
-                    skip_dither: false,
-                    crop_rect: std::ptr::null(),
-                    ycbcr_range: 0, // full range, BT.709
-                    ycbcr_range_bit_depth: 0,
-                };
-                pw(
-                    (api.encoder_encode_gpu_scaled)(encoder, &acquire, &release, &info, rate),
-                    "PyroWave GPU encode",
-                )
+                super::encode_image(encoder, self.image, sync, rate)
             }
         }
 
@@ -1168,10 +1363,6 @@ impl PyroEncoder {
         };
         enc.set_bitrate(bitrate_kbps);
         Ok(enc)
-    }
-
-    pub fn is_zero_copy(&self) -> bool {
-        self.gpu.is_some()
     }
 
     /// `copy` fills the shared texture (an `ID3D11Texture2D*`, slice 0).

@@ -11,6 +11,10 @@ tracing.workspace = true
 libloading = "=0.9.1"
 ash = { version = "=0.38.0", default-features = false, features = ["std"] }
 
+# Tries out which image layouts VAAPI takes (dmabuf.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "=0.38.0", default-features = false, features = ["std", "loaded"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
   "Win32_Foundation",
