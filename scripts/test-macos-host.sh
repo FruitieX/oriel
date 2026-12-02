@@ -86,6 +86,7 @@ if ! ORIEL_DEBUG_SURFACES=3 "$bin" connect mac --codec hevc --headless "${SECOND
   failed=1
 fi
 grep -E "^(surface|removing|host:)" "$out/displays.log" || true
+grep -E "virtual display|displays:" "$out/host.log" || true
 "$bin" connect mac --codec hevc --screenshot "$out/client.png" --screenshot-after 3 > "$out/window.log" 2>&1 ||
   echo "no screenshot (see window.log)"
 exit "$failed"
