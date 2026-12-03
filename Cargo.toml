@@ -18,7 +18,7 @@ oriel-audio = { path = "crates/oriel-audio" }
 oriel-clipboard = { path = "crates/oriel-clipboard" }
 oriel-sck = { path = "crates/oriel-sck" }
 
-anyhow = "=1.0.104"
+anyhow = "=1.0.105"
 thiserror = "=2.0.21"
 bytes = "=1.12.2"
 serde = { version = "=1.0.229", features = ["derive"] }
