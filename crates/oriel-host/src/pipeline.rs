@@ -112,6 +112,23 @@ pub struct Shared {
     /// ones to be decoded.
     blocked_since_us: AtomicU64,
     pub geometry: Mutex<Geometry>,
+    /// When recent frames were sent, and how long they took to be decoded.
+    acks: Mutex<AckTimes>,
+}
+
+/// Times from sending a frame to the client's decode acknowledgement:
+/// the network and the client's decoder together. Hardware decoders take
+/// a few milliseconds and may hold a frame or two, which the round trip
+/// alone does not show.
+#[derive(Default)]
+struct AckTimes {
+    /// Frame and when it was sent (µs since `epoch`), oldest first.
+    sent: std::collections::VecDeque<(u64, u64)>,
+    /// The shortest time in this window and the one before (µs; 0 = none):
+    /// the decoder's own delay, without frames queueing behind each other.
+    window_start: Option<Instant>,
+    shortest: u64,
+    shortest_before: u64,
 }
 
 impl Default for Shared {
@@ -131,6 +148,7 @@ impl Default for Shared {
             delivery: Mutex::new(None),
             blocked_since_us: AtomicU64::new(0),
             geometry: Mutex::new(Geometry::default()),
+            acks: Mutex::new(AckTimes::default()),
         }
     }
 }
@@ -139,9 +157,54 @@ impl Shared {
     /// The client decoded every frame up to `seq`.
     pub fn decoded(&self, seq: u64) {
         if self.decoded_below.fetch_max(seq + 1, Ordering::Relaxed) <= seq {
-            self.last_decoded_us
-                .store(self.epoch.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let now = self.epoch.elapsed().as_micros() as u64;
+            self.last_decoded_us.store(now, Ordering::Relaxed);
+            let mut acks = self.acks.lock();
+            let mut took = None;
+            while let Some(&(sent_seq, at)) = acks.sent.front() {
+                if sent_seq > seq {
+                    break;
+                }
+                if sent_seq == seq {
+                    took = Some(now.saturating_sub(at).max(1));
+                }
+                acks.sent.pop_front();
+            }
+            if let Some(took) = took {
+                if acks
+                    .window_start
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                {
+                    acks.window_start = Some(Instant::now());
+                    acks.shortest_before = acks.shortest;
+                    acks.shortest = 0;
+                }
+                if acks.shortest == 0 || took < acks.shortest {
+                    acks.shortest = took;
+                }
+            }
         }
+    }
+
+    /// Frame `seq` goes to the client now.
+    fn sending(&self, seq: u64) {
+        let mut acks = self.acks.lock();
+        if acks.sent.len() >= 64 {
+            acks.sent.pop_front();
+        }
+        acks.sent
+            .push_back((seq, self.epoch.elapsed().as_micros() as u64));
+    }
+
+    /// How long a frame takes at least, lately, from being sent to being
+    /// decoded by the client.
+    fn decode_latency(&self) -> Option<Duration> {
+        let acks = self.acks.lock();
+        [acks.shortest, acks.shortest_before]
+            .into_iter()
+            .filter(|&us| us > 0)
+            .min()
+            .map(Duration::from_micros)
     }
 
     fn set_blocked(&self, blocked: bool) {
@@ -621,6 +684,11 @@ impl Pipeline {
         let mut window_captured = 0u32;
         let mut window_encoded = 0u32;
         let mut window_blocked = false;
+        // Held back on the client (slot checks), and the longest gap between
+        // frames sent, for the once-a-second debug line.
+        let mut window_held = 0u32;
+        let mut window_gap = Duration::ZERO;
+        let mut last_sent = Instant::now();
         let mut slow_windows = 0;
         // Automatic bitrate looks at quarter seconds.
         let mut quarter = Quarter::new(&self.shared);
@@ -846,6 +914,20 @@ impl Pipeline {
                     && wanted >= 10
                     && (window_encoded as f64) < wanted as f64 * 0.75;
                 let ratio = window_encoded as f64 / wanted.max(1) as f64;
+                tracing::debug!(
+                    captured = window_captured,
+                    sent = window_encoded,
+                    wanted,
+                    held = window_held,
+                    longest_gap_ms = window_gap.as_millis() as u64,
+                    decode_latency_ms = self
+                        .shared
+                        .decode_latency()
+                        .map_or(0.0, |d| d.as_secs_f64() * 1000.0),
+                    "frames in the last second"
+                );
+                window_held = 0;
+                window_gap = Duration::ZERO;
                 self.send(Event::Health(oriel_proto::HostHealth {
                     sent_fps: window_encoded.min(u16::MAX as u32) as u16,
                     wanted_fps: wanted.min(u16::MAX as u32) as u16,
@@ -891,11 +973,16 @@ impl Pipeline {
             if !(has_frame && (dirty || force_key || refresh)) || Instant::now() < next_slot {
                 continue;
             }
-            let rtt = self.rtt();
-            let limit = (rtt.as_secs_f64() / interval.as_secs_f64()).ceil() as u64 + 2;
+            // Frames on their way, and in the client's decoder: a hardware
+            // decoder's delay counts as much as the network's.
+            let latency = self
+                .rtt()
+                .max(self.shared.decode_latency().unwrap_or_default());
+            let limit = (latency.as_secs_f64() / interval.as_secs_f64()).ceil() as u64 + 2;
             let held = self.shared.in_flight() >= limit.clamp(2, 16);
             self.shared.set_blocked(held);
             if held {
+                window_held += 1;
                 blocked = true;
                 window_blocked = true;
                 quarter.blocked = true;
@@ -954,6 +1041,7 @@ impl Pipeline {
                 Ok(Some(out)) => {
                     encode_errors = 0;
                     let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
+                    self.shared.sending(seq);
                     let header = FrameHeader {
                         surface: self.config.surface,
                         seq,
@@ -971,6 +1059,8 @@ impl Pipeline {
                     }
                     quarter.bytes += out.data.len() as u64;
                     self.send(Event::Frame(header, out.data))?;
+                    window_gap = window_gap.max(last_sent.elapsed());
+                    last_sent = Instant::now();
                     window_encoded += 1;
                     quarter.encoded += 1;
                     if refresh {
