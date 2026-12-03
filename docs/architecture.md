@@ -145,7 +145,15 @@ sharing starts, as later there may be nobody at the Mac.
 The virtual display is CoreGraphics' undocumented `CGVirtualDisplay`
 (`capture/virtual_display.rs`), looked up at run time. As on Windows, the
 session switches to it when no display shows a picture
-(`Event::NoPicture`).
+(`Event::NoPicture`). While the lid is closed the built-in display does
+not count as a display (macOS briefly turns it on after each wake, then
+off again for want of an external one), so a session goes straight to the
+virtual display, which macOS keeps on as it would an external monitor. A
+session holds `PreventSystemSleep` (honoured on power only) and wakes the
+displays when macOS darkens them anyway. With `ClientMsg::SetMirror` the
+Mac's own displays mirror the virtual one (`CGConfigureDisplayMirrorOfDisplay`
+for this process only), so the windows already open are on it at the
+client's size; the built-in display has only 16:10 modes.
 
 ## Client
 

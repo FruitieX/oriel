@@ -157,6 +157,10 @@ pub fn run(
     if e.mute_host {
         session.send(ClientMsg::SetMuteHost { enabled: true });
     }
+    // Hosts before protocol 19 skip this.
+    if e.mirror_display {
+        session.send(ClientMsg::SetMirror { enabled: true });
+    }
     // Hosts before protocol 16 skip this.
     session.send(ClientMsg::SetRateSensitivity {
         sensitivity: crate::config::rate_sensitivity(&e.rate_sensitivity),
@@ -1310,6 +1314,11 @@ impl Viewer {
         if old.mute_host != new.mute_host {
             s.send(ClientMsg::SetMuteHost {
                 enabled: new.mute_host,
+            });
+        }
+        if old.mirror_display != new.mirror_display {
+            s.send(ClientMsg::SetMirror {
+                enabled: new.mirror_display,
             });
         }
         if (old.audio, &old.playback_device) != (new.audio, &new.playback_device)

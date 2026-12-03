@@ -472,6 +472,30 @@ fn display_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
         grid(ui, "display", |ui| {
             if let Some(mode) = effective.virtual_display {
                 virtual_mode_rows(ui, rows, &host, live, mode, effective.resolution);
+                // Only macOS hosts mirror their displays onto it.
+                let platform = rows
+                    .config
+                    .hosts
+                    .get(&host)
+                    .and_then(|h| h.platform.as_deref());
+                if platform == Some("macos") {
+                    let mut on = effective.mirror_display;
+                    ui.label("Mirror");
+                    if ui
+                        .checkbox(&mut on, "The Mac's own desktop")
+                        .on_hover_text(
+                            "The Mac's displays show the extra display, so the windows \
+                             already open are on it, at this size. Undone when you \
+                             disconnect",
+                        )
+                        .changed()
+                    {
+                        rows.config.host_mut(&host).mirror_display = Some(on);
+                        rows.outcome.changed = true;
+                    }
+                    ui.label("");
+                    ui.end_row();
+                }
             } else if !live.modes.is_empty() {
                 ui.label("Resolution")
                     .on_hover_text("Switches the host's display for the session");

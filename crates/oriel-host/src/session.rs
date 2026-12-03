@@ -69,6 +69,8 @@ pub async fn run(
 
     // A virtual monitor replaces the chosen display while set.
     let mut virtual_mode = settings.virtual_display;
+    // Until the client asks for it (`SetMirror`).
+    crate::capture::set_mirror(options.source, false);
     // Switched to a virtual display because no monitor showed anything.
     let mut auto_virtual = false;
     if virtual_mode.is_some() && !crate::capture::virtual_display_available(options.source) {
@@ -564,6 +566,9 @@ pub async fn run(
                                 audio = start_audio(&conn, options.source, audio_device.clone(), audio_kbps, audio_seq.clone(), &ev_tx_audio);
                             }
                         }
+                    }
+                    Some(ClientMsg::SetMirror { enabled }) => {
+                        crate::capture::set_mirror(options.source, enabled);
                     }
                     Some(ClientMsg::SetMuteHost { enabled }) => {
                         if !enabled {

@@ -121,6 +121,17 @@ pub fn virtual_display_available(source: SourceKind) -> bool {
     }
 }
 
+/// Have the host's own displays mirror the virtual monitor (macOS), so the
+/// windows already open are on it. Elsewhere the virtual monitor extends
+/// the desktop.
+pub fn set_mirror(source: SourceKind, on: bool) {
+    #[cfg(target_os = "macos")]
+    if source == SourceKind::Auto {
+        macos::set_mirror(on);
+    }
+    let _ = (source, on);
+}
+
 /// A session's claim on the extra display's mode (see `claim_virtual`).
 /// Windows keeps one virtual monitor for all sessions: the newest claim
 /// sets its mode, and dropping a claim gives it back to the one before.

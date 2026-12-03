@@ -132,6 +132,9 @@ pub struct HostPrefs {
     pub audio_device: Option<String>,
     /// Use this window as an extra display of the host, "WIDTHxHEIGHT@HZ".
     pub virtual_display: Option<String>,
+    /// Have the host's own displays mirror the extra display (macOS hosts),
+    /// so its open windows are on it.
+    pub mirror_display: Option<bool>,
     /// For the "client" resolution: 0.1–1.
     pub resolution_scale: Option<f32>,
     /// Not a setting: the host's operating system as it last said
@@ -172,6 +175,7 @@ pub struct Effective {
     pub resolution: Resolution,
     pub audio_device: Option<String>,
     pub virtual_display: Option<oriel_proto::VirtualMode>,
+    pub mirror_display: bool,
 }
 
 impl Effective {
@@ -443,6 +447,7 @@ impl ClientConfig {
             resolution: Resolution::parse(h.resolution.as_deref(), h.resolution_scale),
             audio_device: h.audio_device.clone().filter(|d| !d.is_empty()),
             virtual_display: h.virtual_display.as_deref().and_then(parse_virtual_mode),
+            mirror_display: h.mirror_display.unwrap_or(false),
         }
     }
 

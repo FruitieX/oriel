@@ -3,7 +3,11 @@
 
 use std::{
     ffi::c_void,
-    sync::{Arc, Weak},
+    ptr,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -14,9 +18,11 @@ use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGColorSpace, CGContext, CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayMode,
-    CGDisplaySetDisplayMode, CGError, CGEvent, CGImage, CGRestorePermanentDisplayConfiguration,
-    kCGColorSpaceSRGB,
+    CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGColorSpace,
+    CGCompleteDisplayConfiguration, CGConfigureDisplayMirrorOfDisplay, CGConfigureOption,
+    CGContext, CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayMirrorsDisplay, CGDisplayMode,
+    CGDisplaySetDisplayMode, CGError, CGEvent, CGGetOnlineDisplayList, CGImage,
+    CGRestorePermanentDisplayConfiguration, kCGColorSpaceSRGB, kCGNullDirectDisplay,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::kCVPixelFormatType_32BGRA;
@@ -368,9 +374,13 @@ fn unpremultiply(rgba: &mut [u8]) {
     }
 }
 
+/// The virtual display in use, and its mode.
+static CURRENT: Mutex<Option<(VirtualMode, Weak<VirtualDisplay>)>> = Mutex::new(None);
+/// Whether the Mac's own displays mirror the virtual one (`set_mirror`).
+static MIRROR: AtomicBool = AtomicBool::new(false);
+
 /// The virtual display in this mode, created on first use.
 fn virtual_display(mode: VirtualMode) -> Result<Arc<VirtualDisplay>> {
-    static CURRENT: Mutex<Option<(VirtualMode, Weak<VirtualDisplay>)>> = Mutex::new(None);
     let mut current = CURRENT.lock();
     if let Some((m, display)) = current.as_ref()
         && *m == mode
@@ -379,8 +389,76 @@ fn virtual_display(mode: VirtualMode) -> Result<Arc<VirtualDisplay>> {
         return Ok(display);
     }
     let display = Arc::new(VirtualDisplay::new(mode)?);
+    if MIRROR.load(Ordering::Relaxed) {
+        mirror(display.id(), true);
+    }
     *current = Some((mode, Arc::downgrade(&display)));
     Ok(display)
+}
+
+/// Have the Mac's own displays mirror the virtual one (now, if there is
+/// one, and whenever one is made), so the windows already open are on it,
+/// at its size. The virtual display going ends it.
+pub fn set_mirror(on: bool) {
+    if MIRROR.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    let display = CURRENT.lock().as_ref().and_then(|(_, d)| d.upgrade());
+    if let Some(display) = display {
+        mirror(display.id(), on);
+    }
+}
+
+/// Every other display mirrors `id` (or stops mirroring it). Only for as
+/// long as this process runs: macOS undoes it should oriel crash.
+fn mirror(id: CGDirectDisplayID, on: bool) {
+    let mut ids = [0; 32];
+    let mut count = 0;
+    // SAFETY: room for as many as it is told.
+    if unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) }
+        != CGError::Success
+    {
+        return;
+    }
+    let others: Vec<_> = ids[..count as usize]
+        .iter()
+        .copied()
+        .filter(|&d| d != id && (on || CGDisplayMirrorsDisplay(d) == id))
+        .collect();
+    if others.is_empty() {
+        return;
+    }
+    // SAFETY: the configuration is completed (or cancelled) before it goes.
+    unsafe {
+        let mut config = ptr::null_mut();
+        if CGBeginDisplayConfiguration(&mut config) != CGError::Success {
+            tracing::warn!("cannot change the display arrangement");
+            return;
+        }
+        for &other in &others {
+            let master = if on { id } else { kCGNullDirectDisplay };
+            if CGConfigureDisplayMirrorOfDisplay(config, other, master) != CGError::Success {
+                tracing::warn!(other, "cannot mirror a display");
+                CGCancelDisplayConfiguration(config);
+                return;
+            }
+        }
+        let result = CGCompleteDisplayConfiguration(config, CGConfigureOption::ForAppOnly);
+        if result == CGError::Success {
+            tracing::info!(
+                id,
+                ?others,
+                on,
+                "the Mac's displays mirror the extra display"
+            );
+        } else {
+            tracing::warn!(
+                code = result.0,
+                on,
+                "macOS refused to mirror the extra display"
+            );
+        }
+    }
 }
 
 /// A display's mode, set for a session.

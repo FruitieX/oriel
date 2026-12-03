@@ -23,7 +23,7 @@ pub const ALPN: &[u8] = b"oriel/1";
 /// when it only checks whether the host is up.
 pub const PROBE_REASON: &[u8] = b"probe";
 
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 pub const DEFAULT_PORT: u16 = 48600;
 /// Upper bound for a single control/input message.
 pub const MAX_MESSAGE_LEN: usize = 32 * 1024 * 1024;
@@ -221,6 +221,12 @@ pub enum ClientMsg {
     /// How readily automatic bitrate takes delay and loss for congestion.
     SetRateSensitivity {
         sensitivity: RateSensitivity,
+    },
+    /// Have the host's own displays mirror the virtual monitor while one is
+    /// streamed (macOS hosts), so the desktop's windows are on it; sent
+    /// after `StartStream` (hosts start without).
+    SetMirror {
+        enabled: bool,
     },
 }
 
