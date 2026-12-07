@@ -23,7 +23,7 @@ pub const ALPN: &[u8] = b"oriel/1";
 /// when it only checks whether the host is up.
 pub const PROBE_REASON: &[u8] = b"probe";
 
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 pub const DEFAULT_PORT: u16 = 48600;
 /// Upper bound for a single control/input message.
 pub const MAX_MESSAGE_LEN: usize = 32 * 1024 * 1024;
@@ -109,6 +109,9 @@ pub struct StreamSettings {
     /// Capture with Windows Graphics Capture rather than Desktop
     /// Duplication (Windows hosts): the cursor stays out of the picture.
     pub graphics_capture: bool,
+    /// Send no picture or sound: the session only carries input (and the
+    /// clipboard, controllers and microphone). Mouse input is relative.
+    pub input_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -614,6 +617,7 @@ mod tests {
             full_chroma: vec![Codec::Hevc],
             software_encode: false,
             graphics_capture: false,
+            input_only: false,
         });
         let bytes = encode_framed(&msg).unwrap();
         let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;

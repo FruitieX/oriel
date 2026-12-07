@@ -81,6 +81,7 @@ impl ViewerOptions {
                 full_chroma: full_chroma_codecs(e.full_chroma),
                 software_encode: e.encoding == "software",
                 graphics_capture: e.capture == "graphics",
+                input_only: e.input_only,
             },
             hardware_decode: e.decoding != "software",
             config,
@@ -100,6 +101,9 @@ pub enum ViewerExit {
     /// The connection ended; `retry` when it was lost rather than closed by
     /// the host.
     Lost { reason: String, retry: bool },
+    /// Connect again with these options (a setting the host takes only at
+    /// the start of a session changed).
+    Reconnect(Box<ViewerOptions>),
 }
 
 /// Show a connected session until it ends.
@@ -379,7 +383,12 @@ impl Viewer {
             last_shown: None,
             shown_jitter_ms: 0.0,
             closed: None,
-            first_frame: None,
+            // No frames come without a picture: count from the start.
+            first_frame: options
+                .config
+                .effective(Some(&options.target))
+                .input_only
+                .then(Instant::now),
             frames_presented: 0,
             latency_ms: 0.0,
             screenshot_taken: false,
@@ -1237,6 +1246,19 @@ impl Viewer {
         if old == new {
             return;
         }
+        if old.input_only != new.input_only && self.exit.is_none() {
+            // The host sets up capture (or not) when a session starts.
+            let mut options = ViewerOptions::from_config(
+                &self.options.target,
+                self.config.clone(),
+                self.options.paths.clone(),
+            );
+            options.settings.display = self.display;
+            options.hardware_decode = self.options.hardware_decode;
+            self.session.close();
+            self.exit = Some(ViewerExit::Reconnect(Box::new(options)));
+            return;
+        }
         let s = &self.session;
         if old.codec != new.codec
             || old.full_chroma != new.full_chroma
@@ -1618,6 +1640,9 @@ struct OverlayState {
     menu_button_scale: f32,
     /// A touch screen (Android): touch controls and no shortcuts.
     touch: bool,
+    /// No picture (see `Effective::input_only`), and whether input goes to
+    /// the host now.
+    input_only: Option<bool>,
     keyboard: bool,
     sticky: [bool; 4],
     zoomed: bool,
@@ -1726,6 +1751,7 @@ impl From<&Viewer> for OverlayState {
             menu_button_pos: v.config.menu_button_pos,
             menu_button_scale: v.config.menu_button_scale.clamp(0.5, 2.5),
             touch: cfg!(target_os = "android"),
+            input_only: v.in_force.input_only.then(|| v.captured()),
             #[cfg(target_os = "android")]
             keyboard: crate::android::keyboard_shown(),
             #[cfg(not(target_os = "android"))]
@@ -1743,6 +1769,40 @@ impl From<&Viewer> for OverlayState {
             }),
         }
     }
+}
+
+/// What an input-only session shows instead of the picture.
+fn input_only_card(ctx: &egui::Context, s: &OverlayState, captured: bool) {
+    use crate::theme;
+    egui::Window::new("Input only")
+        .title_bar(false)
+        .frame(theme::dialog_frame())
+        .collapsible(false)
+        .resizable(false)
+        .interactable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 80.0).clamp(200.0, 360.0));
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new("Input only").heading().strong());
+                ui.add_space(6.0);
+                let text = if s.touch {
+                    format!(
+                        "Touches and typing control {}. No picture or sound is sent.",
+                        s.host_name
+                    )
+                } else if captured {
+                    format!(
+                        "Your keyboard, mouse and controllers control {}. \
+                         Press {} to get them back.",
+                        s.host_name, s.shortcut
+                    )
+                } else {
+                    format!("Click here to control {}.", s.host_name)
+                };
+                ui.add(egui::Label::new(text).wrap());
+            });
+        });
 }
 
 /// The settings the menu edits: this host's, in `config`.
@@ -1875,6 +1935,12 @@ fn overlay(ctx: &egui::Context, s: &OverlayState, settings: &mut MenuSettings) -
                 }
             });
         return actions;
+    }
+
+    if let Some(captured) = s.input_only
+        && !s.menu_open
+    {
+        input_only_card(ctx, s, captured);
     }
 
     // The always-available way in and out: a button with the shortcut

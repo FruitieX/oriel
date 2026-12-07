@@ -66,9 +66,15 @@ pub async fn run(
         }
     };
     tracing::info!(?settings, "starting stream");
+    // Nothing to capture or encode: only input (and the clipboard,
+    // controllers and microphone) flows.
+    let input_only = settings.input_only;
+    if input_only {
+        status.lock().set_codec(conn.stable_id(), "input only");
+    }
 
     // A virtual monitor replaces the chosen display while set.
-    let mut virtual_mode = settings.virtual_display;
+    let mut virtual_mode = settings.virtual_display.filter(|_| !input_only);
     // Until the client asks for it (`SetMirror`).
     crate::capture::set_mirror(options.source, false);
     // Switched to a virtual display because no monitor showed anything.
@@ -91,6 +97,7 @@ pub async fn run(
         && crate::mac::displays().is_empty();
     #[cfg(any(windows, target_os = "macos"))]
     if virtual_mode.is_none()
+        && !input_only
         && displays_off
         && crate::capture::virtual_display_available(options.source)
     {
@@ -137,36 +144,63 @@ pub async fn run(
     if let Some(codec) = options.codec {
         codecs.retain(|c| *c == codec);
     }
-    let pipeline = pipeline::spawn(
-        pipeline::Config {
-            source: options.source,
-            target: match virtual_mode {
-                Some(mode) => Target::Virtual(mode),
-                None => Target::Display(settings.display),
+    let pipeline = (!input_only).then(|| {
+        pipeline::spawn(
+            pipeline::Config {
+                source: options.source,
+                target: match virtual_mode {
+                    Some(mode) => Target::Virtual(mode),
+                    None => Target::Display(settings.display),
+                },
+                surface: 1,
+                codecs,
+                bitrate_kbps: if settings.bitrate_kbps == 0 {
+                    options.default_bitrate_kbps
+                } else {
+                    settings.bitrate_kbps
+                },
+                max_fps: settings.max_fps.clamp(1, 240),
+                encoder: options.encoder.clone(),
+                auto_codec: settings.auto_codec,
+                full_chroma: settings.full_chroma.clone(),
+                software_encode: settings.software_encode,
+                graphics_capture: settings.graphics_capture,
+                pyrowave_kbps: settings.pyrowave_kbps.max(10_000),
+                // The client turns it on with SetAutoBitrate right after.
+                auto_bitrate: false,
+                rate_sensitivity: Default::default(),
             },
-            surface: 1,
-            codecs,
-            bitrate_kbps: if settings.bitrate_kbps == 0 {
-                options.default_bitrate_kbps
-            } else {
-                settings.bitrate_kbps
-            },
-            max_fps: settings.max_fps.clamp(1, 240),
-            encoder: options.encoder.clone(),
-            auto_codec: settings.auto_codec,
-            full_chroma: settings.full_chroma.clone(),
-            software_encode: settings.software_encode,
-            graphics_capture: settings.graphics_capture,
-            pyrowave_kbps: settings.pyrowave_kbps.max(10_000),
-            // The client turns it on with SetAutoBitrate right after.
-            auto_bitrate: false,
-            rate_sensitivity: Default::default(),
-        },
-        shared.clone(),
-        test.clone(),
-        cmd_rx,
-        ev_tx,
-    );
+            shared.clone(),
+            test.clone(),
+            cmd_rx,
+            ev_tx,
+        )
+    });
+    // GNOME injects input through the screen cast's remote desktop session,
+    // which the capturer would otherwise hold. (Its runtime may not be
+    // started or stopped on this one's threads.)
+    #[cfg(target_os = "linux")]
+    let gnome_session = if input_only
+        && options.source == crate::capture::SourceKind::Auto
+        && crate::gnome::GnomeSession::available()
+    {
+        let target = Target::Display(settings.display);
+        match tokio::task::spawn_blocking(move || crate::gnome::GnomeSession::shared(target))
+            .await?
+        {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!("cannot start a GNOME remote desktop session: {e:#}");
+                ctl.send(&HostMsg::Notice {
+                    text: format!("Cannot control this computer: {e:#}"),
+                })
+                .await?;
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let clip_events = ev_tx_audio.clone();
     let clipboard = oriel_clipboard::start(
@@ -181,23 +215,26 @@ pub async fn run(
 
     // The display mode chosen by the client, given up when dropped.
     let mut mode_guard: Option<crate::modes::ModeClaim> = None;
-    if let Some(res) = settings.resolution.filter(|_| virtual_mode.is_none()) {
+    if let Some(res) = settings
+        .resolution
+        .filter(|_| virtual_mode.is_none() && !input_only)
+    {
         mode_guard = set_mode(options.source, settings.display, res, &ev_tx_audio);
     }
     let mut display = settings.display;
     // The client's resolution, applied to whichever display is streamed.
-    let mut resolution = settings.resolution;
+    let mut resolution = settings.resolution.filter(|_| !input_only);
 
     // Continues across device switches, so the client's jitter buffer
     // does not mistake the new packets for stale ones.
     let audio_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let mut audio_enabled = settings.audio;
+    let mut audio_enabled = settings.audio && !input_only;
     let mut audio_device = settings.audio_device.clone();
     // Opus bitrate; clients set it with `SetAudioBitrate`.
     let mut audio_kbps = 128u32;
     // The host's speakers, muted for the client (`SetMuteHost`).
     let mut mute: Option<oriel_audio::HostMute> = None;
-    let mut audio = if settings.audio {
+    let mut audio = if audio_enabled {
         start_audio(
             &conn,
             options.source,
@@ -461,6 +498,13 @@ pub async fn run(
                 msg = ctl_rx.recv() => match msg {
                     None | Some(ClientMsg::Bye) => break,
                     Some(ClientMsg::RequestKeyframe) => { let _ = cmd_tx.send(Cmd::Keyframe); }
+                    // No display is streamed.
+                    Some(
+                        ClientMsg::SelectDisplay { .. }
+                        | ClientMsg::SetVirtualDisplay { .. }
+                        | ClientMsg::SetResolution { .. }
+                        | ClientMsg::SetMirror { .. },
+                    ) if input_only => {}
                     Some(ClientMsg::SelectDisplay { id }) => {
                         // The previous display gets its own mode back; the
                         // new one gets the client's resolution, before
@@ -550,9 +594,9 @@ pub async fn run(
                         }
                     }
                     Some(ClientMsg::SetAudio { enabled }) => {
-                        audio_enabled = enabled;
+                        audio_enabled = enabled && !input_only;
                         drop(audio.take());
-                        if enabled {
+                        if audio_enabled {
                             audio = start_audio(&conn, options.source, audio_device.clone(), audio_kbps, audio_seq.clone(), &ev_tx_audio);
                         }
                     }
@@ -619,8 +663,12 @@ pub async fn run(
     });
     rtt_task.abort();
     let _ = tokio::task::spawn_blocking(move || {
-        let _ = pipeline.join();
+        if let Some(pipeline) = pipeline {
+            let _ = pipeline.join();
+        }
         let _ = injector.join();
+        #[cfg(target_os = "linux")]
+        drop(gnome_session);
     })
     .await;
     tracing::info!("session ended");

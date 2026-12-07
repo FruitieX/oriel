@@ -21,6 +21,7 @@ pub async fn run(
     hardware: bool,
     duration: Duration,
 ) -> Result<()> {
+    let input_only = settings.input_only;
     let connected = connection::connect(paths, target).await?;
     println!(
         "connected to {} ({} displays)",
@@ -185,10 +186,18 @@ pub async fn run(
         }
         if !still {
             wiggle += 1;
-            s.input(InputEvent::MouseMove {
-                surface: 1,
-                x: 400 + (wiggle % 200),
-                y: 300,
+            // Input only: no picture to point into, so relative motion.
+            s.input(if input_only {
+                InputEvent::MouseMotion {
+                    dx: if wiggle % 40 < 20 { 5 } else { -5 },
+                    dy: 0,
+                }
+            } else {
+                InputEvent::MouseMove {
+                    surface: 1,
+                    x: 400 + (wiggle % 200),
+                    y: 300,
+                }
             });
         }
         if last_report.elapsed() >= Duration::from_secs(1) {
@@ -218,8 +227,10 @@ pub async fn run(
     }
     s.close();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    if frames == 0 {
-        bail!("no frames were decoded");
+    match (input_only, frames) {
+        (false, 0) => bail!("no frames were decoded"),
+        (true, 1..) => bail!("the host sent {frames} frames to an input-only session"),
+        _ => {}
     }
     Ok(())
 }

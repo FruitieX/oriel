@@ -438,6 +438,23 @@ impl Panel {
 
 fn display_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
     let host = rows.host.unwrap_or_default().to_string();
+    grid(ui, "input-only", |ui| {
+        rows.toggle(
+            ui,
+            "Input only",
+            "No picture or sound",
+            "Send only the keyboard, mouse (captured), controllers and clipboard: for a \
+             computer whose own screen you can see. Changing it reconnects.",
+            |_| false,
+            |_, _| {},
+            |h| &mut h.input_only,
+        );
+    });
+    ui.add_space(10.0);
+    if rows.config.effective(Some(&host)).input_only {
+        grid(ui, "display", |ui| fullscreen_row(ui, rows));
+        return;
+    }
     if let Some(live) = live {
         let effective = rows.config.effective(Some(&host));
         theme::section_title(ui, "Stream");

@@ -176,6 +176,19 @@ Audio stops after 100 ms of digital silence without advancing the sequence
 number, so the client sees no loss and simply re-primes its buffer. The window cursor is set to the host's cursor image; in relative mode
 the pointer is locked and raw motion is sent.
 
+## Input only
+
+`StreamSettings::input_only` (the per-host "Input only" setting, `oriel
+connect --input-only`) asks for a session without picture or sound, for a
+computer whose own screen is in view. The host starts no capture pipeline
+or audio capture and ignores display, resolution and sound requests; the
+injector, clipboard, gamepads and microphone run as usual. On GNOME the
+session holds a Mutter remote desktop session itself (the capturer
+normally does), since input goes through it. With no picture to point
+into, the client always captures the pointer and sends relative motion;
+the menu shortcut releases it. The host only reads the flag when the
+session starts, so the viewer reconnects when it changes.
+
 ## Microphone
 
 The client captures its microphone like host sound (10 ms Opus,

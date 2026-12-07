@@ -132,6 +132,10 @@ enum Command {
         /// Do not stream sound.
         #[arg(long)]
         no_audio: bool,
+        /// Send only keyboard, mouse and controllers: no picture or sound
+        /// (for a computer whose own screen is in view).
+        #[arg(long)]
+        input_only: bool,
         /// Display to stream (see `oriel info` on the host); default primary.
         #[arg(long)]
         display: Option<u32>,
@@ -395,6 +399,7 @@ fn run() -> Result<()> {
             pyrowave_bitrate,
             software_decode,
             no_audio,
+            input_only,
             display,
             fullscreen,
             mouse,
@@ -414,6 +419,7 @@ fn run() -> Result<()> {
                 || stats
                 || mouse.is_some()
                 || no_audio
+                || input_only
                 || menu_shortcut.is_some();
             {
                 let h = file.host_mut(&host);
@@ -447,6 +453,9 @@ fn run() -> Result<()> {
                 }
                 if no_audio {
                     h.audio = Some(false);
+                }
+                if input_only {
+                    h.input_only = Some(true);
                 }
                 if let Some(m) = mouse {
                     h.mouse = Some(

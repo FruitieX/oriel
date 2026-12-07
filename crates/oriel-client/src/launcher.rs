@@ -252,6 +252,9 @@ pub fn run(
         launcher.connect(target.clone());
     }
     let mut first_viewer = true;
+    // Options for the next connection to their host, from a viewer that
+    // reconnects.
+    let mut next_viewer: Option<ViewerOptions> = None;
 
     loop {
         launcher.result = None;
@@ -263,16 +266,20 @@ pub fn run(
             continue;
         };
         launcher.window_wanted = true;
-        let viewer_options = match &options.viewer {
-            Some(v) => ViewerOptions {
-                target: target.clone(),
-                ..v.clone()
+        let next = next_viewer.take().filter(|o| o.target == target);
+        let viewer_options = match (next, &options.viewer) {
+            (Some(o), _) => o,
+            (None, viewer) => match viewer {
+                Some(v) => ViewerOptions {
+                    target: target.clone(),
+                    ..v.clone()
+                },
+                None => ViewerOptions::from_config(
+                    &target,
+                    launcher.config.clone(),
+                    Some(launcher.paths.clone()),
+                ),
             },
-            None => ViewerOptions::from_config(
-                &target,
-                launcher.config.clone(),
-                Some(launcher.paths.clone()),
-            ),
         };
         let exit = app::run(&mut event_loop, &launcher.rt, connected, viewer_options)?;
         tracing::info!(?exit, "viewer ended");
@@ -280,7 +287,8 @@ pub fn run(
         launcher.config =
             ClientConfig::load(&launcher.paths).unwrap_or_else(|_| launcher.config.clone());
         let quit = options.quit_with_viewer && first_viewer && !launcher.has_tray;
-        first_viewer = false;
+        // A reconnect continues the same viewer.
+        first_viewer &= matches!(exit, ViewerExit::Reconnect(_));
         match exit {
             ViewerExit::Closed if quit => break,
             ViewerExit::Closed | ViewerExit::Back => {
@@ -288,6 +296,11 @@ pub fn run(
                     break;
                 }
                 launcher.status.clear();
+            }
+            ViewerExit::Reconnect(o) => {
+                next_viewer = Some(*o);
+                launcher.status.clear();
+                launcher.connect(target);
             }
             ViewerExit::Lost { reason, retry } => {
                 launcher.status = format!("Disconnected from {target}: {reason}");

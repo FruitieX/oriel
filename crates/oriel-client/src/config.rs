@@ -137,6 +137,9 @@ pub struct HostPrefs {
     pub mirror_display: Option<bool>,
     /// For the "client" resolution: 0.1–1.
     pub resolution_scale: Option<f32>,
+    /// Send only input (keyboard, mouse, controllers): no picture or
+    /// sound, for a computer whose own screen is in view.
+    pub input_only: Option<bool>,
     /// Not a setting: the host's operating system as it last said
     /// (`HostMsg::Platform`), so settings for others can be hidden.
     pub platform: Option<String>,
@@ -176,6 +179,9 @@ pub struct Effective {
     pub audio_device: Option<String>,
     pub virtual_display: Option<oriel_proto::VirtualMode>,
     pub mirror_display: bool,
+    /// No picture or sound (see [`HostPrefs::input_only`]): the fields
+    /// above that would ask for them are off, and the mouse is captured.
+    pub input_only: bool,
 }
 
 impl Effective {
@@ -402,6 +408,7 @@ impl ClientConfig {
     pub fn effective(&self, host: Option<&str>) -> Effective {
         let empty = HostPrefs::default();
         let h = host.and_then(|h| self.hosts.get(h)).unwrap_or(&empty);
+        let input_only = h.input_only.unwrap_or(false);
         Effective {
             fullscreen: h.fullscreen.unwrap_or(self.fullscreen),
             codec: h.codec.clone().unwrap_or_else(|| self.codec_key()),
@@ -421,7 +428,12 @@ impl ClientConfig {
             encoding: h.encoding.clone().unwrap_or_else(|| self.encoding.clone()),
             capture: h.capture.clone().unwrap_or_else(|| self.capture.clone()),
             max_fps: h.max_fps.unwrap_or(self.max_fps),
-            mouse: h.mouse.clone().unwrap_or_else(|| self.mouse.clone()),
+            // Without a picture, absolute positions mean nothing.
+            mouse: if input_only {
+                "captured".into()
+            } else {
+                h.mouse.clone().unwrap_or_else(|| self.mouse.clone())
+            },
             scroll_speed: {
                 let speed = h.scroll_speed.unwrap_or(self.scroll_speed);
                 if speed.is_finite() {
@@ -432,9 +444,9 @@ impl ClientConfig {
             },
             invert_scroll: h.invert_scroll.unwrap_or(self.invert_scroll),
             gamepads: h.gamepads.unwrap_or(self.gamepads),
-            audio: h.audio.unwrap_or(self.audio),
+            audio: h.audio.unwrap_or(self.audio) && !input_only,
             audio_kbps: h.audio_kbps.unwrap_or(self.audio_kbps),
-            mute_host: h.mute_host.unwrap_or(self.mute_host),
+            mute_host: h.mute_host.unwrap_or(self.mute_host) && !input_only,
             playback_device: device(h.playback_device.as_ref(), &self.playback_device),
             microphone: h.microphone.unwrap_or(self.microphone),
             microphone_device: device(h.microphone_device.as_ref(), &self.microphone_device),
@@ -444,10 +456,19 @@ impl ClientConfig {
                 .clone()
                 .unwrap_or_else(|| self.menu_button.clone()),
             warnings: h.warnings.clone().unwrap_or_else(|| self.warnings.clone()),
-            resolution: Resolution::parse(h.resolution.as_deref(), h.resolution_scale),
+            resolution: if input_only {
+                Resolution::Host
+            } else {
+                Resolution::parse(h.resolution.as_deref(), h.resolution_scale)
+            },
             audio_device: h.audio_device.clone().filter(|d| !d.is_empty()),
-            virtual_display: h.virtual_display.as_deref().and_then(parse_virtual_mode),
-            mirror_display: h.mirror_display.unwrap_or(false),
+            virtual_display: h
+                .virtual_display
+                .as_deref()
+                .and_then(parse_virtual_mode)
+                .filter(|_| !input_only),
+            mirror_display: h.mirror_display.unwrap_or(false) && !input_only,
+            input_only,
         }
     }
 
