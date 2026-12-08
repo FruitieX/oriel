@@ -45,7 +45,7 @@ block2 = "=0.6.2"
 libc = "=0.2.191"
 
 [target.'cfg(target_os = "android")'.dependencies]
-android_system_properties = "=0.1.6"
+android_system_properties = "=0.1.7"
 jni = "=0.22.4"
 
 [target.'cfg(windows)'.dependencies]

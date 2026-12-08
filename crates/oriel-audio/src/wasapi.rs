@@ -69,9 +69,17 @@ pub struct Loopback {
 /// until it calls back, so they cannot be freed under a slow activation.
 #[implement(IActivateAudioInterfaceCompletionHandler)]
 struct Activated {
-    tx: std::sync::mpsc::Sender<windows::core::Result<IUnknown>>,
+    tx: std::sync::mpsc::Sender<windows::core::Result<Agile>>,
     _params: Box<AUDIOCLIENT_ACTIVATION_PARAMS>,
 }
+
+/// The activated interface, on its way from the callback's thread to the one
+/// that waits for it (windows-rs needs a COM object's fields to be `Send`).
+struct Agile(IUnknown);
+
+// SAFETY: interfaces that `ActivateAudioInterfaceAsync` activates are agile
+// (Microsoft documents them as such), so any thread may use them.
+unsafe impl Send for Agile {}
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
     fn ActivateCompleted(
@@ -85,7 +93,9 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
             // SAFETY: both out-pointers are valid for the call.
             unsafe { operation.GetActivateResult(&mut hr, &mut unknown)? };
             hr.ok()?;
-            unknown.ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(-1)))
+            unknown
+                .map(Agile)
+                .ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(-1)))
         })();
         let _ = self.tx.send(result);
         Ok(())
@@ -151,6 +161,7 @@ impl Loopback {
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .context("process loopback did not activate")?
                 .context("activate process loopback")?
+                .0
                 .cast()?;
             tracing::debug!("process loopback activated");
             const RATE: u32 = 48_000;
