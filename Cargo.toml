@@ -49,6 +49,6 @@ arboard = { version = "=3.7.0", default-features = false }
 windows-service = "=0.8.1"
 tray-icon = "=0.26.1"
 hex = "=0.4.3"
-windows = "=0.62.2"
+windows = "=0.101.0"
 [profile.release]
 strip = "debuginfo"
