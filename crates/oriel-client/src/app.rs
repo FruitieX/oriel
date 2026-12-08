@@ -89,6 +89,42 @@ impl ViewerOptions {
             screenshot: None,
         }
     }
+
+    /// With "This screen", ask for `screen`'s size (physical pixels) from
+    /// the start, for the extra display too: the window is not there yet to
+    /// say. A Windows host would otherwise add its extra display at the
+    /// saved size, then remove it and add it again at this one.
+    pub fn fit_screen(&mut self, screen: Option<(u32, u32)>) {
+        let resolution = self.config.effective(Some(&self.target)).resolution;
+        if !matches!(resolution, Resolution::Client(_)) {
+            return;
+        }
+        let Some((width, height)) = resolution.size(screen) else {
+            return;
+        };
+        self.settings.resolution = Some((width, height));
+        if let Some(mode) = &mut self.settings.virtual_display {
+            mode.width = width;
+            mode.height = height;
+        }
+    }
+}
+
+/// The size of the screen a window on `monitor` (or else the primary or
+/// only one) shows on, in physical pixels.
+pub fn screen_size(
+    monitor: Option<winit::monitor::MonitorHandle>,
+    event_loop: &ActiveEventLoop,
+) -> Option<(u32, u32)> {
+    let monitor = monitor
+        .or_else(|| event_loop.primary_monitor())
+        .or_else(|| {
+            let mut all = event_loop.available_monitors();
+            let first = all.next();
+            all.next().is_none().then_some(first).flatten()
+        })?;
+    let size = monitor.size();
+    Some((size.width, size.height))
 }
 
 /// Why the viewer window went away.
@@ -1255,6 +1291,11 @@ impl Viewer {
             );
             options.settings.display = self.display;
             options.hardware_decode = self.options.hardware_decode;
+            options.fit_screen(
+                self.window()
+                    .and_then(|w| w.current_monitor())
+                    .map(|m| (m.size().width, m.size().height)),
+            );
             self.session.close();
             self.exit = Some(ViewerExit::Reconnect(Box::new(options)));
             return;
@@ -2778,6 +2819,38 @@ fn offered_codecs(choice: &str) -> (Vec<oriel_proto::Codec>, bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn this_screen_sizes_the_extra_display_from_the_start() {
+        use super::ViewerOptions;
+        use crate::config::ClientConfig;
+        use oriel_proto::VirtualMode;
+        let mut config = ClientConfig::default();
+        let h = config.host_mut("pc");
+        h.virtual_display = Some("1920x1080@120".into());
+        h.resolution = Some("client".into());
+        let mut o = ViewerOptions::from_config("pc", config.clone(), None);
+        assert_eq!(o.settings.resolution, None);
+        o.fit_screen(Some((1920, 1200)));
+        assert_eq!(o.settings.resolution, Some((1920, 1200)));
+        let mode = VirtualMode {
+            width: 1920,
+            height: 1200,
+            refresh_hz: 120,
+        };
+        assert_eq!(o.settings.virtual_display, Some(mode));
+        // Not knowing the screen leaves the saved size to the window.
+        let mut o = ViewerOptions::from_config("pc", config.clone(), None);
+        o.fit_screen(None);
+        assert_eq!(o.settings.resolution, None);
+        assert_eq!(o.settings.virtual_display.map(|m| m.height), Some(1080));
+        // A fixed size stays as it is.
+        config.host_mut("pc").resolution = Some("1280x720".into());
+        let mut o = ViewerOptions::from_config("pc", config, None);
+        o.fit_screen(Some((1920, 1200)));
+        assert_eq!(o.settings.resolution, Some((1280, 720)));
+        assert_eq!(o.settings.virtual_display.map(|m| m.height), Some(1080));
+    }
+
     /// Clicks on a button with `sense` after `keys` were typed (each
     /// pressed and released in its own pass).
     fn clicks_after(sense: egui::Sense, keys: &[egui::Key]) -> bool {

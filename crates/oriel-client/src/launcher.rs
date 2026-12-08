@@ -259,7 +259,8 @@ pub fn run(
     loop {
         launcher.result = None;
         event_loop.run_app_on_demand(&mut launcher)?;
-        let Some(LauncherResult::Connected(connected, target)) = launcher.result.take() else {
+        let Some(LauncherResult::Connected(connected, target, screen)) = launcher.result.take()
+        else {
             if launcher.quit || !launcher.has_tray {
                 break;
             }
@@ -281,6 +282,8 @@ pub fn run(
                 ),
             },
         };
+        let mut viewer_options = viewer_options;
+        viewer_options.fit_screen(screen);
         let exit = app::run(&mut event_loop, &launcher.rt, connected, viewer_options)?;
         tracing::info!(?exit, "viewer ended");
         // The session saves the settings changed in its menu.
@@ -325,7 +328,8 @@ pub fn run(
 }
 
 enum LauncherResult {
-    Connected(Connected, String),
+    /// With the size of the screen the viewer is likely to open on.
+    Connected(Connected, String, Option<(u32, u32)>),
 }
 
 struct Reconnect {
@@ -781,7 +785,11 @@ impl Launcher {
                     Ok(connected) => {
                         self.status.clear();
                         self.reconnect = None;
-                        self.result = Some(LauncherResult::Connected(connected, target));
+                        // The viewer opens where the start window is, as
+                        // a rule.
+                        let monitor = self.gfx.as_ref().and_then(|(w, ..)| w.current_monitor());
+                        let screen = app::screen_size(monitor, event_loop);
+                        self.result = Some(LauncherResult::Connected(connected, target, screen));
                         event_loop.exit();
                         return;
                     }

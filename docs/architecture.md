@@ -109,7 +109,9 @@ force, and when its session ends or leaves the display, the display goes
 back to the mode of the claim before. Capture reopens at the new size.
 Windows only offers the driver's own modes (all 16:9) and scaled versions of
 the one the monitor was added with, so for any other mode (1920×1200, say)
-the monitor is removed and added again.
+the monitor is removed and added again. With "This screen" the client
+puts its screen's size in the start settings (from the start window's
+monitor), so the monitor is added at that size to begin with.
 The driver drops all its monitors when not pinged within its watchdog
 timeout, so a thread pings it while any exist. The pipeline keeps the
 monitor across capture restarts (desktop switches) and resizes, and
