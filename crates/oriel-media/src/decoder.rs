@@ -795,7 +795,11 @@ pub(crate) mod tests {
             eprintln!("skipping: no PyroWave");
             return;
         }
-        let (format, sharp) = stripes_spread(Codec::PyroWave, None, true).unwrap();
+        // The library loads on CI runners, but their GPUs have no PyroWave.
+        let Some((format, sharp)) = stripes_spread(Codec::PyroWave, None, true) else {
+            eprintln!("skipping: no PyroWave device");
+            return;
+        };
         let (blurred_format, blurred) = stripes_spread(Codec::PyroWave, None, false).unwrap();
         eprintln!("PyroWave Cr spread: 4:4:4 {sharp:.1}, 4:2:0 {blurred:.1}");
         assert_eq!(format, PlaneFormat::Yuv444p);
