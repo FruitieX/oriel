@@ -430,6 +430,9 @@
                 remapPathsHook
                 + lib.optionalString windowsCross ''
                   export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="$CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS $ORIEL_REMAP_RUSTFLAGS"
+                  # winpthreads' headers (sched.h for AWS-LC's jitterentropy);
+                  # the mingw compiler does not search them on its own.
+                  export CFLAGS_x86_64_pc_windows_gnu="-isystem ${mingw.windows.pthreads}/include $CFLAGS"
                   # Prefixed mingw tools (dlltool for windows-rs import libraries).
                   export PATH="$PATH:${mingw.stdenv.cc}/bin:${mingw.stdenv.cc.bintools.bintools}/bin"
                 '';

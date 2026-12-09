@@ -77,11 +77,13 @@ section() {
       "Compiled in by opusic-sys $(crate_version opusic-sys) from the sources it bundles." \
       "Homepage: https://opus-codec.org"
   fi
-  if dir=$(crate_dir ring) && [ -n "$dir" ]; then
-    texts=("$dir/LICENSE" "$dir/LICENSE-BoringSSL" "$dir/LICENSE-other-bits")
-    section "C and assembly code in ring $(crate_version ring), much of it from BoringSSL and OpenSSL" \
-      "ISC AND Apache-2.0 (each file names its license)" \
-      "Source: https://github.com/briansmith/ring"
+  if dir=$(crate_dir aws-lc-sys) && [ -n "$dir" ]; then
+    texts=("$dir/aws-lc/LICENSE")
+    section "AWS-LC, the C and assembly code in aws-lc-sys $(crate_version aws-lc-sys) (a fork of BoringSSL and OpenSSL)" \
+      "$(jq -r '[.crates[] | select(.package.name == "aws-lc-sys")][0].package.license' "$work/crates.json") (each file names its license)" \
+      "Compiled in by aws-lc-sys from the sources it bundles; the license file lists the" \
+      "third-party code among them (Fiat Cryptography, s2n-bignum, Jitter Entropy)." \
+      "Source: https://github.com/aws/aws-lc"
   fi
   if dir=$(crate_dir libsqlite3-sys) && [ -n "$dir" ]; then
     section "SQLite $(sed -n 's/^#define SQLITE_VERSION *"\(.*\)"/\1/p' "$dir/sqlite3/sqlite3.h")" \
