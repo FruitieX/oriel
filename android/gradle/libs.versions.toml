@@ -3,7 +3,7 @@ agp = "9.5.3"
 kotlin = "2.5.0"
 
 [libraries]
-firebase-messaging = { module = "com.google.firebase:firebase-messaging", version = "26.0.2" }
+firebase-messaging = { module = "com.google.firebase:firebase-messaging", version = "26.0.3" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
