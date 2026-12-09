@@ -31,7 +31,7 @@ rcgen = "=0.14.12"
 sha2 = "=0.11.3"
 spake2 = "=0.4.0"
 hmac = "=0.13.0"
-rand = "=0.10.4"
+rand = "=0.10.5"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 clap = { version = "=4.6.10", features = ["derive"] }
