@@ -40,7 +40,7 @@ Read [docs/architecture.md](docs/architecture.md) first.
 - `scripts/rust-notices.sh PACKAGE OUT TARGET...` writes the license
   notices of the Rust crates in a program (cargo-about: `about.toml`
   lists the accepted licenses, `packaging/notices/rust.hbs` the layout),
-  then of the C code their build scripts compile in (libopus, ring,
+  then of the C code their build scripts compile in (libopus, AWS-LC,
   SQLite, …; add a section there when a new `-sys` crate vendors C). Every
   package ships it as `THIRD-PARTY-NOTICES-RUST.txt` (the Nix packages in
   `share/licenses/<name>`, the APK in `assets/licenses`); CI's checks

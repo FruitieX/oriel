@@ -23,4 +23,4 @@ ignore-build-dependencies = true
 ignore-dev-dependencies = true
 # cargo-about's built-in clarifications for crates whose license files it
 # cannot match on its own.
-workarounds = ["ring", "rustls"]
+workarounds = ["rustls"]
