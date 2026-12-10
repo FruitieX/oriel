@@ -310,8 +310,8 @@ mod tests {
         };
         let devices = Devices {
             devices: vec![
-                device("watermelon", 1, true),
-                device("tangelo", 2, true),
+                device("desk", 1, true),
+                device("laptop", 2, true),
                 device("phone", 3, false),
             ],
             user: "me".into(),
@@ -325,7 +325,7 @@ mod tests {
             Some("10.0.0.1:48600")
         );
         assert_eq!(
-            known.lookup("tangelo").unwrap().address.as_deref(),
+            known.lookup("laptop").unwrap().address.as_deref(),
             Some("192.168.1.5:48600")
         );
         assert_eq!(cached_devices(&paths).len(), 3);
