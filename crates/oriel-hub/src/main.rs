@@ -79,7 +79,13 @@ async fn main() -> Result<()> {
     tracing::info!(%bind, "listening");
     axum::serve(listener, api::router(app))
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("install SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
         })
         .await?;
     Ok(())
