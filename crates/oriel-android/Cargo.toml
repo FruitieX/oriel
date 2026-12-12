@@ -3,6 +3,7 @@ name = "oriel-android"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish = false
 
 # The Android app: `scripts/build-android.sh` packages this library into an

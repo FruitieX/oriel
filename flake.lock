@@ -9,11 +9,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1794616879,
-        "narHash": "sha256-aKTUCh+5fu1jEG0+8v3nJ52CW0++DO3Z6MrdDQDPM2I=",
+        "lastModified": 1796983276,
+        "narHash": "sha256-+Fi2YiNULdEE45iKNn1Lnis+9OfIWOjQQUPomrBT9ho=",
         "owner": "tadfisher",
         "repo": "android-nixpkgs",
-        "rev": "ac663a76412e8038b97616f7c09f61239f824a48",
+        "rev": "4e2b26b93654b3b5881037804fed3c43392b2bfe",
         "type": "github"
       },
       "original": {
@@ -63,11 +63,11 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1793726008,
-        "narHash": "sha256-jQp1wKvbwWdLBASTXkSi/VYmDJ5AbBi1WvcMt9HWJC8=",
+        "lastModified": 1796840808,
+        "narHash": "sha256-CiN1yJeCXmymj87irCF6TEvUCqZU7dRwN0C91bQ5t/Y=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "1d060086d60cb76a40cf37109f979d88a5bd6396",
+        "rev": "a349d4b3ce421fa2a68b233bf13609665ebf0884",
         "type": "github"
       },
       "original": {
@@ -91,11 +91,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1793956102,
-        "narHash": "sha256-dASUovwB3DUoTm6daga0hsNZZAFCCGlUS4FPBjK0OwA=",
+        "lastModified": 1797011676,
+        "narHash": "sha256-KXEAssYuJ2WRdhxEYNBnWWFpcAk7MFJwJxNb5y35FHc=",
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "74cebce67ef6671ea48fda353a5be2d229bd2920",
+        "rev": "50e7fb59e4cb12a3371e42eebfb392fe9ffc963d",
         "type": "github"
       },
       "original": {

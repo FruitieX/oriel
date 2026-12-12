@@ -3,6 +3,7 @@ name = "oriel-hub"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish = false
 
 # The optional hub (see docs/hub.md): logins, the account's device list,

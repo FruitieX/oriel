@@ -125,6 +125,10 @@
               pkgs.cargo-about
               pkgs.jq
             ];
+            # nixpkgs' cargo setup hook would make the -sys crates link system
+            # libraries; keep the vendored SQLite and AWS-LC that every other
+            # target builds (their notices are in scripts/rust-notices.sh).
+            dontCargoUseSystemLibs = true;
             postInstall = rustNotices "oriel-hub";
             meta.mainProgram = "oriel-hub";
           };
@@ -285,7 +289,7 @@
           # The same for the DLLs scripts/package-windows.sh takes from Nix.
           third-party-meta-windows = pkgs.callPackage ./nix/third-party-meta.nix {
             nixpkgsRev = nixpkgs.rev;
-            roots = with pkgs.pkgsCross.mingwW64; [
+            roots = with pkgs.pkgsCross.mingw-msvcrt-x86_64; [
               (callPackage ./nix/pyrowave.nix { })
               windows.pthreads
             ];
@@ -301,7 +305,7 @@
           isLinux = pkgs.stdenv.hostPlatform.isLinux;
           # Cross-compiling the Windows host is set up on x86_64 Linux only.
           windowsCross = system == "x86_64-linux";
-          mingw = pkgs.pkgsCross.mingwW64;
+          mingw = pkgs.pkgsCross.mingw-msvcrt-x86_64;
           pyrowave = pkgs.callPackage ./nix/pyrowave.nix { };
 
           rust = pkgs.rust-bin.stable.latest.default.override {
