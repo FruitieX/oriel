@@ -22,7 +22,7 @@ base64 = "=0.23.1"
 rusqlite = { version = "=0.44.0", features = ["bundled"] }
 serde_json = "=1.0.157"
 ureq = { version = "=3.6.0", features = ["json"] }
-aws-lc-rs = "=1.19.0"
+aws-lc-rs = "=1.20.0"
 
 [dev-dependencies]
 tower = { version = "=0.5.3", features = ["util"] }
