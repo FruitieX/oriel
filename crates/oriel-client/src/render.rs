@@ -409,12 +409,12 @@ impl Renderer {
             self.video = Some(self.create_video(frame.format, size));
         }
         let video = self.video.as_ref().unwrap();
-        for i in 0..frame.plane_count() {
+        for (i, texture) in video.planes.iter().enumerate().take(frame.plane_count()) {
             let (data, stride) = frame.plane(i);
             let (w, h) = frame.plane_size(i);
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &video.planes[i],
+                    texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
