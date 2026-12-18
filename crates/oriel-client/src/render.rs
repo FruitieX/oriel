@@ -520,6 +520,14 @@ impl Renderer {
         result
     }
 
+    /// Hand the uploads queued so far to the GPU without drawing. wgpu
+    /// keeps each upload's staging copy until the next submit, so frames
+    /// uploaded while nothing can be drawn (a hidden window that was not
+    /// reported as occluded) piled up without bound: gigabytes an hour.
+    fn flush(&self) {
+        self.queue.submit(std::iter::empty());
+    }
+
     fn draw(
         &mut self,
         viewport: Option<Viewport>,
@@ -541,6 +549,7 @@ impl Renderer {
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
+                self.flush();
                 return Ok(());
             }
             other => {
@@ -550,6 +559,7 @@ impl Renderer {
                 } else {
                     tracing::debug!("skipping a frame: {other:?}");
                 }
+                self.flush();
                 return Ok(());
             }
         };
