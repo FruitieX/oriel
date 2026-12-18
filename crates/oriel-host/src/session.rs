@@ -32,7 +32,7 @@ pub async fn run(
         let bytes = read_frame(&mut ctl.recv)
             .await?
             .context("control stream closed by peer")?;
-        let msg = match oriel_proto::decode::<ClientMsg>(&bytes) {
+        let msg = match oriel_proto::decode_client_msg(&bytes) {
             Ok(msg) => msg,
             // Without stream settings there is nothing to stream.
             Err(e) if bytes.first() == Some(&START_STREAM_TAG) => {

@@ -597,6 +597,22 @@ pub fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, ProtoError> 
     Ok(postcard::from_bytes(bytes)?)
 }
 
+/// Decode a [`ClientMsg`] from a client that may be older: fields added at
+/// the end of [`StreamSettings`] since are missing from its `StartStream`,
+/// and read as zero (off, none, empty) here rather than failing.
+pub fn decode_client_msg(bytes: &[u8]) -> Result<ClientMsg, ProtoError> {
+    match decode(bytes) {
+        Err(ProtoError::Decode(postcard::Error::DeserializeUnexpectedEnd))
+            if bytes.first() == Some(&START_STREAM_TAG) =>
+        {
+            let mut padded = bytes.to_vec();
+            padded.extend_from_slice(&[0; 64]);
+            decode(&padded)
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,6 +640,11 @@ mod tests {
         assert_eq!(len, bytes.len() - 4);
         let back: ClientMsg = decode(&bytes[4..]).unwrap();
         assert!(matches!(back, ClientMsg::StartStream(s) if s.max_fps == 120));
+        // An older client's settings end before the newest fields.
+        let older = &bytes[4..bytes.len() - 1];
+        assert!(decode::<ClientMsg>(older).is_err());
+        let back = decode_client_msg(older).unwrap();
+        assert!(matches!(back, ClientMsg::StartStream(s) if s.max_fps == 120 && !s.input_only));
         assert_eq!(encode(&msg).unwrap()[0], START_STREAM_TAG);
     }
 }
