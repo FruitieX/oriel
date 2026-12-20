@@ -26,7 +26,7 @@ pipewire = "=0.10.1"
 futures-util = { version = "=0.3.34", default-features = false }
 # Virtual gamepads through uinput.
 evdev = "=0.13.2"
-libc = "=0.2.191"
+libc = "=0.2.192"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 oriel-sck.workspace = true
