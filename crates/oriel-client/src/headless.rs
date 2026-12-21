@@ -54,6 +54,14 @@ pub async fn run(
     s.send(oriel_proto::ClientMsg::SetAutoBitrate {
         enabled: std::env::var_os("ORIEL_HEADLESS_FIXED_BITRATE").is_none(),
     });
+    let smoothing = std::env::var("ORIEL_HEADLESS_SMOOTHING").unwrap_or_else(|_| "auto".into());
+    s.frames
+        .0
+        .lock()
+        .set_smoothing(crate::playout::Smoothing::parse(&smoothing));
+    let mut last_shown = None;
+    let mut gaps = Vec::new();
+    let mut delays = Vec::new();
     let start = Instant::now();
     let mut frames = 0u64;
     let mut last_report = Instant::now();
@@ -85,15 +93,24 @@ pub async fn run(
     let mut latency_ms = 0f32;
     let trace_frames = std::env::var_os("ORIEL_DEBUG_FRAMES").is_some();
     while start.elapsed() < duration {
-        let ev = match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+        let wait = s
+            .frames
+            .next_due()
+            .map(|t| t.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_millis(100));
+        let ev = match tokio::time::timeout(wait, rx.recv()).await {
             Ok(Some(ev)) => Some(ev),
             Ok(None) => break,
-            Err(_) => None,
+            Err(_) => Some(UiEvent::FrameReady),
         };
         match ev {
             Some(UiEvent::FrameReady) => {
                 if let Some(ready) = s.frames.take(Instant::now()) {
                     frames += 1;
+                    let now = Instant::now();
+                    if let Some(prev) = last_shown.replace(now) {
+                        gaps.push(now.duration_since(prev).as_micros() as u64);
+                    }
                     // Debugging aid: ORIEL_DEBUG_FRAMES=1 prints each
                     // frame's size and mean brightness (black frames).
                     if trace_frames && let crate::decode::Picture::Cpu(f) = &ready.picture {
@@ -111,6 +128,7 @@ pub async fn run(
                         .lock()
                         .since_capture(ready.header.capture_us, Instant::now())
                     {
+                        delays.push(l.as_micros() as u64);
                         latency_ms = latency_ms * 0.9 + l.as_secs_f32() * 1000.0 * 0.1;
                     }
                 }
@@ -204,7 +222,7 @@ pub async fn run(
             let summary = s.stats.lock().summary();
             let st = s.stats.lock();
             println!(
-                "{} {}x{} via {}: {:.0} fps, {:.1} Mbit/s, encode {:.2} ms, decode {:.2} ms, rtt {:.2} ms, capture→decoded {:.2} ms, presented {frames}",
+                "{} {}x{} via {}: {:.0} fps, {:.1} Mbit/s, encode {:.2} ms, decode {:.2} ms, rtt {:.2} ms, capture→presented {:.2} ms, presented {frames}",
                 st.codec,
                 st.resolution.0,
                 st.resolution.1,
@@ -216,6 +234,21 @@ pub async fn run(
                 s.rtt().as_secs_f32() * 1000.0,
                 latency_ms
             );
+            gaps.sort_unstable();
+            delays.sort_unstable();
+            let ms = |v: &[u64], pct: usize| {
+                v.get(v.len() * pct / 100).copied().unwrap_or(0) as f64 / 1000.0
+            };
+            println!(
+                "presentation gaps p95 {:.1} ms p99 {:.1} ms, over 50 ms {}, latency p95 {:.1} ms, repaired {} total",
+                ms(&gaps, 95),
+                ms(&gaps, 99),
+                gaps.iter().filter(|&&gap| gap > 50_000).count(),
+                ms(&delays, 95),
+                st.repaired
+            );
+            gaps.clear();
+            delays.clear();
             if let Some(a) = s.audio_stats() {
                 println!(
                     "audio: buffered {:.1} ms, lost {}, underruns {}",

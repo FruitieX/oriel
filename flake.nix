@@ -406,7 +406,7 @@
                   ninja
                   glslang
                 ]
-                ++ lib.optionals isLinux [ vulkan-tools ]
+                ++ lib.optionals isLinux [ vulkan-tools iproute2 util-linux ]
                 # The app icon (scripts/package-macos.sh)
                 ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ resvg ]
                 ++ lib.optionals windowsCross [ wineWow64Packages.stable ];

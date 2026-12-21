@@ -359,8 +359,8 @@ const REFRESH_AFTER: Duration = Duration::from_millis(150);
 /// means no monitor shows the display.
 const NO_PICTURE_AFTER: Duration = Duration::from_secs(4);
 
-/// A quarter second of streaming, for automatic bitrate.
-struct Quarter {
+/// A short window of streaming, for automatic bitrate.
+struct RateWindow {
     start: Instant,
     captured: u32,
     encoded: u32,
@@ -371,7 +371,7 @@ struct Quarter {
     congestion_events: u64,
 }
 
-impl Quarter {
+impl RateWindow {
     fn new(shared: &Shared) -> Self {
         Self {
             start: Instant::now(),
@@ -391,12 +391,11 @@ impl Quarter {
         let sent = shared.sent_packets.load(Ordering::Relaxed) - self.sent_packets;
         let lost = shared.lost_packets.load(Ordering::Relaxed) - self.lost_packets;
         let events = shared.congestion_events.load(Ordering::Relaxed) - self.congestion_events;
-        // Reports come every 100 ms while frames arrive; an old one is
-        // about another moment.
+        // Count each delivery report at most once towards persistence.
         let delivery = shared
             .delivery
             .lock()
-            .filter(|(at, _)| at.elapsed() < Duration::from_millis(500))
+            .filter(|(at, _)| *at >= self.start)
             .map(|(_, r)| r);
         let cwnd = shared.cwnd.load(Ordering::Relaxed);
         crate::ratecontrol::Sample {
@@ -690,8 +689,7 @@ impl Pipeline {
         let mut window_gap = Duration::ZERO;
         let mut last_sent = Instant::now();
         let mut slow_windows = 0;
-        // Automatic bitrate looks at quarter seconds.
-        let mut quarter = Quarter::new(&self.shared);
+        let mut rate_window = RateWindow::new(&self.shared);
         // What the encoder runs at, and when it was last reopened for that.
         let mut enc_kbps = self.video_kbps(*bitrate);
         let mut reopened = Instant::now();
@@ -816,7 +814,7 @@ impl Pipeline {
                     };
                     capture_time = Instant::now();
                     window_captured += 1;
-                    quarter.captured += 1;
+                    rate_window.captured += 1;
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -868,10 +866,10 @@ impl Pipeline {
                 }
             }
 
-            if quarter.start.elapsed() >= Duration::from_millis(250) {
-                let mut sample = quarter.sample(&self.shared, self.config.max_fps, self.rtt());
+            if rate_window.start.elapsed() >= Duration::from_millis(100) {
+                let mut sample = rate_window.sample(&self.shared, self.config.max_fps, self.rtt());
                 sample.encoder_kbps = enc_kbps;
-                quarter = Quarter::new(&self.shared);
+                rate_window = RateWindow::new(&self.shared);
                 if self.config.auto_bitrate && codec != Codec::PyroWave {
                     if let Some((kbps, cause)) = self.rate.update(Instant::now(), sample) {
                         if let Some(cause) = cause {
@@ -884,7 +882,7 @@ impl Pipeline {
                     // be reopened may not be yet.
                     let kbps = self.rate.target_kbps().min(*bitrate);
                     if kbps != enc_kbps {
-                        if enc.set_bitrate(kbps) {
+                        if enc.set_bitrate_limited(kbps, kbps < *bitrate) {
                             enc_kbps = kbps;
                         } else {
                             // Reopening costs a keyframe: only for real cuts,
@@ -975,9 +973,18 @@ impl Pipeline {
             }
             // Frames on their way, and in the client's decoder: a hardware
             // decoder's delay counts as much as the network's.
-            let latency = self
-                .rtt()
-                .max(self.shared.decode_latency().unwrap_or_default());
+            // When capacity collapses, RTT can inflate before delivery
+            // reports get back. Growing the window then would pile even
+            // more frames into the queue. The recent minimum decode
+            // turnaround still follows sustained changes of path.
+            let mut rtt = self.rtt();
+            if self.config.auto_bitrate && codec != Codec::PyroWave {
+                let base = self.rate.base_rtt();
+                if !base.is_zero() {
+                    rtt = rtt.min(base);
+                }
+            }
+            let latency = rtt.max(self.shared.decode_latency().unwrap_or_default());
             let limit = (latency.as_secs_f64() / interval.as_secs_f64()).ceil() as u64 + 2;
             let held = self.shared.in_flight() >= limit.clamp(2, 16);
             self.shared.set_blocked(held);
@@ -985,7 +992,7 @@ impl Pipeline {
                 window_held += 1;
                 blocked = true;
                 window_blocked = true;
-                quarter.blocked = true;
+                rate_window.blocked = true;
                 continue;
             }
 
@@ -1057,12 +1064,12 @@ impl Pipeline {
                     if force_key && !out.keyframe {
                         tracing::warn!("encoder ignored a keyframe request");
                     }
-                    quarter.bytes += out.data.len() as u64;
+                    rate_window.bytes += out.data.len() as u64;
                     self.send(Event::Frame(header, out.data))?;
                     window_gap = window_gap.max(last_sent.elapsed());
                     last_sent = Instant::now();
                     window_encoded += 1;
-                    quarter.encoded += 1;
+                    rate_window.encoded += 1;
                     if refresh {
                         refreshes_left -= 1;
                     }

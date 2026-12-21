@@ -410,12 +410,16 @@ pub async fn run(
                 .congestion_events
                 .store(path.congestion_events, Ordering::Relaxed);
             rtt_shared.cwnd.store(path.cwnd, Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
 
     // Packets sent and lost so far, for the loss in each health report.
     let mut packets = (0u64, 0u64);
+    // A short loss burst enables protection for the next two seconds.
+    // Avoid adding traffic to an already growing queue.
+    let mut previous_loss = 0;
+    let mut last_loss = None;
     // Windows resets a monitor's mode when it sleeps or reconnects.
     let mut mode_check = tokio::time::interval(Duration::from_secs(2));
     mode_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -429,7 +433,20 @@ pub async fn run(
                 }
                 event = ev_rx.recv() => match event {
                     None => break,
-                    Some(Event::Frame(header, data)) => send_frame(&conn, header, data, &shared).await,
+                    Some(Event::Frame(header, data)) => {
+                        let lost = shared.lost_packets.load(Ordering::Relaxed);
+                        if lost > previous_loss {
+                            last_loss = Some(std::time::Instant::now());
+                        }
+                        previous_loss = lost;
+                        let protect = client_protocol >= oriel_proto::fec::VERSION
+                            && oriel_proto::fec::SIZES.contains(&data.len())
+                            && last_loss.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                            && shared.delivery.lock().is_some_and(|(at, report)|
+                                at.elapsed() < Duration::from_millis(300)
+                                && report.queue_us < 25_000);
+                        send_frame(&conn, header, data, &shared, protect).await
+                    },
                     Some(Event::Surface(info)) => {
                         status.lock().set_codec(conn.stable_id(), info.codec.name());
                         write_msg(&mut ctl_send, &HostMsg::SurfaceStarted(info)).await?
@@ -708,8 +725,9 @@ fn set_mode(
 async fn send_frame(
     conn: &quinn::Connection,
     header: FrameHeader,
-    data: Vec<u8>,
+    mut data: Vec<u8>,
     shared: &Arc<Shared>,
+    protect: bool,
 ) {
     let mut stream = match conn.open_uni().await {
         Ok(s) => s,
@@ -724,9 +742,14 @@ async fn send_frame(
     let shared = shared.clone();
     tokio::spawn(async move {
         let result: Result<()> = async {
-            stream
-                .write_all(&oriel_proto::encode_framed(&header)?)
-                .await?;
+            let prefix = if protect {
+                let prefix = oriel_proto::fec::header(header, data.len())?;
+                data.extend_from_slice(&oriel_proto::fec::parity(&data));
+                prefix
+            } else {
+                oriel_proto::encode_framed(&header)?
+            };
+            stream.write_all(&prefix).await?;
             stream.write_all(&data).await?;
             stream.finish()?;
             shared.written(header.seq);

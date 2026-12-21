@@ -1699,7 +1699,7 @@ impl From<&Viewer> for OverlayState {
         let summary = v.session.stats.lock().summary();
         let s = v.session.stats.lock();
         let stats_line = format!(
-            "{} {}×{} · {:.0} fps · {:.1} Mbit/s{} · encode {:.1} ms · decode {:.1} ms · capture→draw {:.1} ms · RTT {:.1} ms · jitter {:.1} ms{} · shown ±{:.1} ms\n{} · {}",
+            "{} {}×{} · {:.0} fps · {:.1} Mbit/s{} · encode {:.1} ms · decode {:.1} ms · capture→draw {:.1} ms · RTT {:.1} ms · jitter {:.1} ms{} · shown ±{:.1} ms\n{} · {}{}",
             s.codec,
             s.resolution.0,
             s.resolution.1,
@@ -1722,6 +1722,11 @@ impl From<&Viewer> for OverlayState {
             v.gfx
                 .as_ref()
                 .map_or("", |g| g.renderer.adapter_info.as_str()),
+            if s.repaired > 0 {
+                format!(" · {} frames repaired", s.repaired)
+            } else {
+                String::new()
+            },
         );
         drop(s);
         // Draw the host's cursor ourselves when the local pointer is not

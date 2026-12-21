@@ -758,10 +758,9 @@ fn video_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
                 rows.choice(
                     ui,
                     "Bitrate reacts",
-                    "How readily automatic bitrate takes network delay and loss for \
-                     congestion. Quickly cuts at the first sign of delay; tolerantly \
-                     waits for congestion that lasts, for links that jitter without \
-                     being full (5G, busy Wi-Fi)",
+                    "Balanced adapts to jitter on mobile and Wi-Fi links. Quickly cuts \
+                     at the first sign of delay. Tolerantly waits longer for congestion \
+                     to persist.",
                     |c| c.rate_sensitivity.clone(),
                     |c, v| c.rate_sensitivity = v,
                     |h| &mut h.rate_sensitivity,

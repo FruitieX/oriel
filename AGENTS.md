@@ -153,6 +153,15 @@ Read [docs/architecture.md](docs/architecture.md) first.
   `ORIEL_DEBUG_DIALOG=settings[-<tab>]` or `host-settings[-<tab>]` (the
   first paired host) opens the settings on a tab, and
   `ORIEL_DEBUG_LAUNCHER_SIZE=420x400` sizes the start window.
+- On Linux, run `SCENARIO=loss scripts/test-mobile.sh` inside the dev
+  shell for a headless 1080p60 H.264 stream in a private network namespace
+  (requires unprivileged user namespaces and netem). Other scenarios are
+  `clean`, `jitter`, `drop` (50 → 5 → 50 Mbit/s) and `outage` (250 ms).
+  Use a release build with `ORIEL_BIN=target/release/oriel` or optimize
+  test pattern rendering with
+  `mbx build -p oriel --config profile.dev.package.oriel-host.opt-level=3`.
+  Check host capture and encode times before attributing stutter to the
+  link. `ORIEL_HEADLESS_SMOOTHING=off` disables automatic playout.
 - Bad networks on one machine: the client's `ORIEL_DEBUG_LIMIT_KBPS=N`
   emulates a slow link (automatic bitrate should cut within a second),
   `ORIEL_DEBUG_JITTER_MS=N` holds up every third frame (compare Smoothness

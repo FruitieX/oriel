@@ -1,7 +1,7 @@
 //! Automatic bitrate: follows what the network carries right now, below the
 //! client's chosen bitrate.
 //!
-//! Every quarter second the pipeline reports what it saw. Congestion (the
+//! Every 100 ms the pipeline reports what it saw. Congestion (the
 //! round trip growing over its recent minimum, frames waiting on the client,
 //! or packet loss) cuts the bitrate; a clean link raises it again step by
 //! step, but only while the stream actually uses what it has.
@@ -36,7 +36,7 @@ use std::{
 
 use oriel_proto::{DeliveryReport, RateSensitivity};
 
-/// What the last quarter second looked like.
+/// What the last 100 ms looked like.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Sample {
     pub rtt: Duration,
@@ -162,6 +162,8 @@ pub struct RateControl {
     drain_from: Option<Instant>,
     last_decrease: Option<Instant>,
     last_increase: Instant,
+    /// Rate demonstrated on a clean path, before a transient dip.
+    proven: Option<(Instant, u32)>,
 }
 
 /// How long the round-trip baseline looks back.
@@ -185,7 +187,12 @@ impl RateControl {
             drain_from: None,
             last_decrease: None,
             last_increase: now,
+            proven: None,
         }
+    }
+
+    pub fn base_rtt(&self) -> Duration {
+        self.rtts.iter().map(|(_, r)| *r).min().unwrap_or_default()
     }
 
     pub fn target_kbps(&self) -> u32 {
@@ -222,7 +229,7 @@ impl RateControl {
         sum / (n - 1) as u32
     }
 
-    /// Feed a quarter second's sample. Returns a new target worth applying
+    /// Feed a 100 ms sample. Returns a new target worth applying
     /// and what caused a cut.
     pub fn update(&mut self, now: Instant, s: Sample) -> Option<(u32, Option<Cause>)> {
         // The jitter before this sample, so that a jump does not excuse
@@ -239,7 +246,7 @@ impl RateControl {
             self.rtts.pop_front();
         }
         let p = &self.profile;
-        let base = self.rtts.iter().map(|(_, r)| *r).min().unwrap_or(s.rtt);
+        let base = self.base_rtt();
         // Queues building up somewhere on the path: delay over the baseline
         // by more than this counts.
         let margin = base
@@ -255,7 +262,9 @@ impl RateControl {
         let queue = oneway.map_or(rtt_excess, |d| Duration::from_micros(d.queue_us as u64));
         let rising = oneway
             .is_some_and(|d| d.trend_us_per_s as f32 / 1000.0 >= p.trend && queue >= margin / 2);
-        let delayed = queue > margin;
+        // A retransmission can hold up a few frames. A shrinking queue
+        // without backpressure is already recovering.
+        let delayed = queue > margin && (s.blocked || oneway.is_none_or(|d| d.trend_us_per_s >= 0));
         let lossy = s.loss >= p.loss
             && (!p.signals || s.loss >= p.heavy_loss || rising || queue > margin / 2);
         let ecn = p.signals && s.ecn_marked;
@@ -293,6 +302,22 @@ impl RateControl {
             .filter(|&k| k > 0.0 && k < self.target_kbps as f32 * 0.9 && (s.blocked || rising));
 
         let old = self.target_kbps;
+        if self
+            .proven
+            .is_some_and(|(t, _)| now.duration_since(t) > BASELINE_WINDOW)
+        {
+            self.proven = None;
+        }
+        if cause.is_none()
+            && queue <= margin / 2
+            && s.loss < 0.01
+            && let Some(d) = oneway.filter(|d| d.frames >= 5)
+        {
+            let rate = d.delivered_kbps.min(old);
+            if self.proven.is_none_or(|(_, previous)| rate >= previous) {
+                self.proven = Some((now, rate));
+            }
+        }
         if cause.is_some() {
             if (heavy || ecn || self.streak >= p.persist)
                 && self
@@ -318,11 +343,22 @@ impl RateControl {
             // screen says nothing about what the link carries.
             && s.sent_kbps >= old as f32 * 0.5
         {
-            self.target_kbps = ((old as f32 * 1.1) as u32 + 500).min(self.max_kbps);
+            let probe = (old as f32 * 1.1) as u32 + 500;
+            let recover = self
+                .proven
+                .filter(|_| {
+                    oneway.is_some()
+                        && queue <= margin / 2
+                        && s.loss < 0.01
+                        && s.sent_kbps >= old as f32 * 0.8
+                })
+                .map_or(0, |(_, rate)| rate.min(old + old / 4));
+            self.target_kbps = probe.max(recover).min(self.max_kbps);
             self.last_increase = now;
         }
         // Small steps are not worth an encoder change.
-        let changed = self.target_kbps.abs_diff(old) * 20 >= old;
+        let changed = self.target_kbps.abs_diff(old) * 20 >= old
+            || (old < self.max_kbps && self.target_kbps == self.max_kbps);
         if changed {
             Some((self.target_kbps, cause.filter(|_| self.target_kbps < old)))
         } else {
@@ -491,6 +527,46 @@ mod tests {
             ..clean(60, 45_000.0)
         };
         assert_eq!(after_settling(s), None);
+    }
+
+    #[test]
+    fn falling_delay_does_not_cut_again() {
+        let s = Sample {
+            delivery: report(23, -60, 45_000),
+            ..clean(25, 45_000.0)
+        };
+        assert_eq!(after_settling(s), None);
+    }
+
+    #[test]
+    fn recovers_the_last_few_percent() {
+        let t0 = Instant::now();
+        let mut rc = RateControl::new(19_500, RateSensitivity::Balanced, t0);
+        rc.set_max(20_000);
+        assert_eq!(
+            rc.update(t0 + INCREASE_EVERY, clean(30, 19_500.0)),
+            Some((20_000, None))
+        );
+    }
+
+    #[test]
+    fn fast_recovery_stops_at_recently_delivered_rate() {
+        let t0 = Instant::now();
+        let mut rc = RateControl::new(20_000, RateSensitivity::Balanced, t0);
+        let mut feed = |ms, queue, rate| {
+            rc.update(
+                t0 + Duration::from_millis(ms),
+                Sample {
+                    delivery: report(queue, if queue > 0 { 180 } else { 0 }, rate),
+                    ..clean(30, rate as f32)
+                },
+            )
+        };
+        assert_eq!(feed(100, 0, 14_000), None);
+        assert_eq!(feed(200, 80, 10_000), Some((9000, Some(Cause::Delay))));
+        assert_eq!(feed(1800, 0, 9000), Some((11_250, None)));
+        assert_eq!(feed(2400, 0, 11_250), Some((14_000, None)));
+        assert_eq!(feed(3000, 0, 14_000), Some((15_900, None)));
     }
 
     #[test]

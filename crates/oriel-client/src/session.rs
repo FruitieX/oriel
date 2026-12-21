@@ -8,8 +8,8 @@ use std::{
 };
 
 use anyhow::Result;
-use oriel_net::{ControlStream, read_known, read_msg, write_msg};
-use oriel_proto::{ClientMsg, Datagram, FrameHeader, HostMsg, InputEvent, StreamSettings};
+use oriel_net::{ControlStream, read_frame, read_known, write_msg};
+use oriel_proto::{ClientMsg, Datagram, HostMsg, InputEvent, StreamSettings, fec};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
@@ -356,6 +356,7 @@ pub fn start(
         }
     });
 
+    let recovery = ctl_tx.clone();
     let frame_conn = conn.clone();
     let frame_stats = stats.clone();
     let frame_clock = clock.clone();
@@ -431,21 +432,23 @@ pub fn start(
                 at("waiting for a frame stream".into());
                 let mut stream = frame_conn.accept_uni().await?;
                 at(format!("reading the header of stream {}", stream.id()));
-                // A frame from a host with another protocol version may
-                // not decode; drop just that frame.
-                let header = match tokio::time::timeout(
-                    FRAME_STALL,
-                    read_msg::<FrameHeader>(&mut stream),
-                )
-                .await
+                // Keep enough time for retransmission. An obsolete delta
+                // frame must not pin the whole decoder behind it.
+                let budget = (frame_conn.rtt() * 3 + Duration::from_millis(50))
+                    .clamp(Duration::from_millis(120), FRAME_STALL);
+                let deadline = tokio::time::Instant::now() + budget;
+                let prefix = match tokio::time::timeout_at(deadline, read_frame(&mut stream)).await
                 {
-                    Ok(Ok(Some(header))) => header,
+                    Ok(Ok(Some(bytes))) => bytes,
                     Ok(_) => continue,
                     Err(_) => {
-                        tracing::warn!(stream = %stream.id(), "frame header stopped arriving; skipping it");
-                        let _ = stream.stop(0u32.into());
+                        tracing::warn!(stream = %stream.id(), "frame header missed deadline");
+                        let _ = recovery.send(ClientMsg::RequestKeyframe);
                         continue;
                     }
+                };
+                let Ok((header, mut protected)) = fec::parse(&prefix) else {
+                    continue;
                 };
                 at(format!(
                     "reading frame {} (stream {})",
@@ -455,25 +458,39 @@ pub fn start(
                 let started_us = epoch.elapsed().as_micros() as i64;
                 let local_us = frame_clock.lock().local_us(Instant::now());
                 frame_stats.lock().arrived(header.capture_us, local_us);
-                // One broken frame costs that frame (the decoder asks for
-                // a keyframe), not the rest of the session's video.
-                // Frames are read in order, so a stream whose data stops
-                // coming held up every later frame (minutes, seen after
-                // macOS had the client in the background, with the later
-                // frames already here). Past a second without progress the
-                // frame is given up: the decoder sees the gap and asks for
-                // a keyframe. One broken frame costs that frame, not the
-                // rest of the session's video.
+                // Keyframes may be large and are our recovery point.
+                // Give those the original no-progress timeout.
                 let mut data = Vec::new();
                 loop {
-                    match tokio::time::timeout(FRAME_STALL, stream.read_chunk(1 << 20, true)).await
-                    {
+                    let until = if header.keyframe {
+                        tokio::time::Instant::now() + FRAME_STALL
+                    } else {
+                        deadline
+                    };
+                    let read = stream.read_chunk(1 << 20, protected.is_none());
+                    match tokio::time::timeout_at(until, read).await {
                         Ok(Ok(Some(chunk))) => {
+                            if let Some(pic) = protected.as_mut() {
+                                let offset =
+                                    usize::try_from(chunk.offset)?.checked_sub(4 + prefix.len());
+                                match offset.and_then(|off| pic.push(off, &chunk.bytes)) {
+                                    Some(fec::Progress::Waiting) => continue,
+                                    Some(fec::Progress::Repaired) => {
+                                        tracing::debug!(seq = header.seq, "repaired video frame");
+                                        frame_stats.lock().repaired += 1;
+                                    }
+                                    Some(fec::Progress::Complete) => {}
+                                    None => continue 'frames,
+                                }
+                                data = protected.take().unwrap().finish();
+                                break;
+                            }
                             data.extend_from_slice(&chunk.bytes);
                             if data.len() > 256 * 1024 * 1024 {
                                 anyhow::bail!("frame {} is too large", header.seq);
                             }
                         }
+                        Ok(Ok(None)) if protected.is_some() => continue 'frames,
                         Ok(Ok(None)) => break,
                         Ok(Err(quinn::ReadError::ConnectionLost(e))) => return Err(e.into()),
                         Ok(Err(e)) => {
@@ -481,16 +498,14 @@ pub fn start(
                             continue 'frames;
                         }
                         Err(_) => {
-                            tracing::warn!(
-                                seq = header.seq,
-                                received = data.len(),
-                                "frame stopped arriving; skipping it"
-                            );
+                            tracing::warn!(seq = header.seq, "frame missed deadline");
+                            let _ = recovery.send(ClientMsg::RequestKeyframe);
                             let _ = stream.stop(0u32.into());
                             continue 'frames;
                         }
                     }
                 }
+                drop(stream); // Stop any outstanding retransmission after repair.
                 if let Some(ms) = jitter_ms
                     && header.seq.is_multiple_of(3)
                 {

@@ -18,11 +18,11 @@ use std::{
 use oriel_proto::{DeliveryReport, FrameHeader};
 
 /// How often to report.
-pub const REPORT_EVERY: Duration = Duration::from_millis(100);
+pub const REPORT_EVERY: Duration = Duration::from_millis(50);
 /// How far back the minimum delay looks.
 const BASELINE_WINDOW: Duration = Duration::from_secs(10);
 /// Frames the slope and the delivery rate look at.
-const RECENT: Duration = Duration::from_millis(500);
+const RECENT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy)]
 struct Arrival {

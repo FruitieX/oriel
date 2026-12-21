@@ -259,7 +259,7 @@ pub const CAPTURE_CHOICES: [(&str, &str); 2] = [
 pub const RATE_SENSITIVITIES: [(&str, &str); 3] = [
     ("quick", "Quickly (at any delay)"),
     ("balanced", "Balanced"),
-    ("tolerant", "Tolerantly (mobile data)"),
+    ("tolerant", "Tolerantly (persistent delay)"),
 ];
 
 pub fn rate_sensitivity(key: &str) -> oriel_proto::RateSensitivity {
@@ -273,7 +273,7 @@ pub fn rate_sensitivity(key: &str) -> oriel_proto::RateSensitivity {
 /// Smoothing choices, as (key, label).
 pub const SMOOTHING_CHOICES: [(&str, &str); 8] = [
     ("off", "Off (lowest latency)"),
-    ("auto", "Automatic (as jitter needs)"),
+    ("auto", "Automatic (0–25 ms)"),
     ("10", "10 ms"),
     ("20", "20 ms"),
     ("35", "35 ms"),
@@ -369,7 +369,7 @@ impl Default for ClientConfig {
             bitrate_kbps: 50_000,
             auto_bitrate: true,
             rate_sensitivity: "balanced".into(),
-            smoothing: "off".into(),
+            smoothing: "auto".into(),
             max_fps: 120,
             codecs: vec!["hevc".into(), "h264".into()],
             pyrowave_kbps: 400_000,

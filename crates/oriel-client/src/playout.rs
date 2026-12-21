@@ -39,7 +39,9 @@ const MAX_DELAY_MS: u64 = 100;
 /// How far back the fastest delay is looked for.
 const BASE_WINDOW: Duration = Duration::from_secs(5);
 /// How far back the automatic buffer looks.
-const AUTO_WINDOW: Duration = Duration::from_secs(3);
+const AUTO_WINDOW: Duration = Duration::from_secs(1);
+/// Keep the fast path immediate for small local scheduling variations.
+const AUTO_FLOOR_US: i64 = 3000;
 
 pub struct Playout<T> {
     epoch: Instant,
@@ -112,8 +114,13 @@ impl<T> Playout<T> {
             self.update_auto(now_us);
         }
         self.arrived += 1;
-        // More than a millisecond past its slot: the buffer did not cover it.
-        if self.smoothing != Smoothing::Off && self.due_us(capture_us) < now_us - 1000 {
+        // Do not flag as late the variation Auto deliberately ignores.
+        let tolerance = if self.smoothing == Smoothing::Auto {
+            AUTO_FLOOR_US
+        } else {
+            1000
+        };
+        if self.smoothing != Smoothing::Off && self.due_us(capture_us) < now_us - tolerance {
             self.late += 1;
         }
         // In capture order, should frames ever arrive out of it.
@@ -138,12 +145,21 @@ impl<T> Playout<T> {
             return;
         }
         excess.sort_unstable();
-        let p95 = excess[excess.len() * 95 / 100] as f64 + 1000.0;
-        let target = p95.min(MAX_DELAY_MS as f64 * 1000.0);
+        // Ignore small variations on a steady link. Bound how
+        // much interactive latency we trade for smoother motion, even
+        // while a network queue is draining.
+        let p95 = excess[(excess.len() - 1) * 95 / 100];
+        let target = if p95 <= AUTO_FLOOR_US {
+            0.0
+        } else {
+            (p95 + 500).min(25_000) as f64
+        };
         if target > self.auto_delay_us {
             self.auto_delay_us = target;
         } else {
-            self.auto_delay_us += (target - self.auto_delay_us) * 0.02;
+            // Recover up to half a millisecond per frame without
+            // skipping whole presentation slots as the buffer shrinks.
+            self.auto_delay_us = (self.auto_delay_us - 500.0).max(target);
         }
     }
 
@@ -264,11 +280,28 @@ mod tests {
         let mut p = Playout::new(Smoothing::Auto);
         let t0 = p.epoch;
         for n in 0..200u64 {
-            let t = t0 + Duration::from_micros(n * FRAME_US + 5_000 + n % 2 * 300);
+            let t = t0 + Duration::from_micros(n * FRAME_US + 5_000 + n % 2 * 2500);
             p.push(n * FRAME_US, t, n);
             p.pop_due(t);
         }
-        assert!(p.delay() < Duration::from_millis(2), "{:?}", p.delay());
+        assert_eq!(p.delay(), Duration::ZERO);
+        assert_eq!(p.take_counts(), (200, 0));
+    }
+
+    #[test]
+    fn auto_caps_bursts_and_returns_to_zero() {
+        let mut p = Playout::new(Smoothing::Auto);
+        let mut arrival = 0;
+        for n in 0..240 {
+            let extra = if (30..60).contains(&n) { 80_000 } else { 0 };
+            arrival = arrival.max(n * FRAME_US + extra);
+            p.push(n * FRAME_US, p.epoch + Duration::from_micros(arrival), n);
+            assert!(p.delay() <= Duration::from_millis(25));
+            if n == 50 {
+                assert_eq!(p.delay(), Duration::from_millis(25));
+            }
+        }
+        assert_eq!(p.delay(), Duration::ZERO);
     }
 
     #[test]

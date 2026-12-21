@@ -33,11 +33,31 @@ Streams:
   `InputEvent`s. Moves and clicks must stay ordered, so input is reliable.
 - **Video**: one unidirectional stream per frame, opened in frame order with
   descending priority so older frames finish first. The client reads them
-  sequentially (inter-coded video must be decoded in order).
+  sequentially because inter-coded video must be decoded in order. With
+  protocol 21 or newer, the host can append a 1500-byte XOR parity stripe
+  after the payload. A tagged extension after the unchanged frame header
+  carries the original length. Older clients receive ordinary frames.
+  For two seconds after packet loss, frames from 12,000 bytes up to
+  (excluding) 4 MiB get parity while recent delivery reports show less
+  than 25 ms of queuing. The receiver reads protected payloads by QUIC
+  offset and repairs one contiguous hole of up to 1500 bytes. Header
+  loss and larger gaps still rely on QUIC retransmission. Headers and
+  delta frames get three round trips plus 50 ms, bounded to 120–1000 ms
+  from stream acceptance. Missing the deadline triggers a keyframe request.
+  Keyframe payloads retain the one-second no-progress timeout.
 - **Datagrams**: cursor positions and audio host→client, `FrameAck`
   client→host.
 
 ## Pacing
+
+The server uses Quinn's BBR congestion controller so that isolated losses
+do not repeatedly cut the transport window on radio links. While video
+arrives, the client reports delivery every 50 ms. The host samples every
+100 ms and remembers the highest recent rate delivered without congestion
+for up to ten seconds to accelerate recovery. Automatic bitrate also
+paces against the recent minimum RTT or minimum decode turnaround,
+whichever is longer. This keeps a sudden RTT spike from expanding the
+window while frames are already queuing.
 
 The host encodes a frame only when the screen changed, the frame-rate slot
 has come, and fewer than `ceil(RTT / frame interval) + 2` frames are
@@ -160,7 +180,9 @@ client's size; the built-in display has only 16:10 modes.
 ## Client
 
 The decoder thread prefers VAAPI (Linux), D3D11VA (Windows) or VideoToolbox
-(macOS) and publishes only the newest frame. On Linux with Vulkan, VAAPI
+(macOS) and queues decoded frames for playout. Automatic smoothing uses
+the 95th percentile of excess delay over the last second, capped at 25 ms.
+At each redraw the newest due frame wins. On Linux with Vulkan, VAAPI
 frames stay on the GPU: each is mapped to DRM PRIME (which waits for the
 decode) and its NV12 planes are imported into wgpu as DMA-BUF textures,
 once per decoder surface; the renderer holds the last three shown frames so

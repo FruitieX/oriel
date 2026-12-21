@@ -53,10 +53,14 @@ app in more detail.
   original round-trip-based behaviour. NVENC, Quick Sync and x264 change the
   bitrate on the fly; other encoders are reopened (a keyframe), at most
   every 2 s. PyroWave keeps its own fallback to HEVC.
-- Smoothness (Settings → Video): off by default for the lowest latency;
-  Automatic or a fixed 10–100 ms holds frames so that network jitter does
-  not make motion stutter, showing each frame at its capture time plus the
-  buffer. The statistics show the buffer and how evenly frames are shown.
+- Smoothness (Settings → Video) defaults to Automatic for new settings.
+  It adds 0–25 ms of buffering as jitter changes. Off shows the newest
+  frame immediately. Fixed buffers of 10–100 ms remain available. Saved
+  choices, including Off, are preserved.
+- On lossy links, updated hosts and clients automatically use parity to
+  repair missing video data where possible. Statistics show how many
+  frames were repaired. Bitrate adaptation and repair leave the desktop
+  and video dimensions unchanged.
 - Warnings that explain a slow stream while it lasts: a link that cannot
   carry the bitrate, packet loss, jitter, high latency, sound dropouts, a
   host that stops answering, slow encoding or decoding, and a host on
