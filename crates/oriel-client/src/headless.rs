@@ -19,6 +19,7 @@ pub async fn run(
     target: &str,
     settings: StreamSettings,
     hardware: bool,
+    mut prefs: crate::config::Effective,
     duration: Duration,
 ) -> Result<()> {
     let input_only = settings.input_only;
@@ -54,11 +55,13 @@ pub async fn run(
     s.send(oriel_proto::ClientMsg::SetAutoBitrate {
         enabled: std::env::var_os("ORIEL_HEADLESS_FIXED_BITRATE").is_none(),
     });
-    let smoothing = std::env::var("ORIEL_HEADLESS_SMOOTHING").unwrap_or_else(|_| "auto".into());
-    s.frames
-        .0
-        .lock()
-        .set_smoothing(crate::playout::Smoothing::parse(&smoothing));
+    if let Ok(value) = std::env::var("ORIEL_HEADLESS_SMOOTHING") {
+        prefs.smoothing = value;
+    }
+    s.frames.0.lock().set_smoothing(prefs.playout());
+    if prefs.low_latency {
+        s.send(oriel_proto::ClientMsg::SetLowLatency { enabled: true });
+    }
     let mut last_shown = None;
     let mut gaps = Vec::new();
     let mut delays = Vec::new();

@@ -37,6 +37,7 @@ pub struct Config {
     pub pyrowave_kbps: u32,
     /// Adapt the bitrate to the network, up to `bitrate_kbps`.
     pub auto_bitrate: bool,
+    pub low_latency: bool,
     pub rate_sensitivity: oriel_proto::RateSensitivity,
 }
 
@@ -53,6 +54,7 @@ pub enum Cmd {
     GraphicsCapture(bool),
     Bitrate(u32),
     AutoBitrate(bool),
+    LowLatency(bool),
     RateSensitivity(oriel_proto::RateSensitivity),
     MaxFps(u32),
     PyroWaveBitrate(u32),
@@ -359,6 +361,26 @@ const REFRESH_AFTER: Duration = Duration::from_millis(150);
 /// means no monitor shows the display.
 const NO_PICTURE_AFTER: Duration = Duration::from_secs(4);
 
+/// A delayed capture can put the slot clock out of phase with refresh
+/// for the rest of the session. Allow a fresh picture to use the next
+/// slot early, but keep charging one full interval per frame.
+fn earliest_slot(due: Instant, interval: Duration, low_latency: bool) -> Instant {
+    let early = if low_latency {
+        interval.min(Duration::from_secs(1) / 60).max(interval / 4)
+    } else {
+        interval / 4
+    };
+    due.checked_sub(early).unwrap_or(due)
+}
+
+/// Cover the decode round trip plus one slot for ACK timing. Normal
+/// mode allows one more slot for jitter. Never force stop-and-wait.
+fn frame_limit(latency: Duration, interval: Duration, low_latency: bool) -> u64 {
+    let spare = if low_latency { 1 } else { 2 };
+    let slots = latency.as_nanos().div_ceil(interval.as_nanos());
+    (slots + spare).clamp(2, 16) as u64
+}
+
 /// A short window of streaming, for automatic bitrate.
 struct RateWindow {
     start: Instant,
@@ -661,8 +683,7 @@ impl Pipeline {
     ) -> Result<Flow> {
         let interval = Duration::from_secs(1) / self.config.max_fps.max(1);
         let (width, height) = cap.size();
-        // When the next frame is due. Frames may go up to a quarter interval
-        // early (capture jitter) without raising the average rate.
+        // The frame-rate clock advances independently of early sends.
         let mut next_due = Instant::now();
         let mut capture_time = Instant::now();
         let mut has_frame = false;
@@ -731,6 +752,7 @@ impl Pipeline {
                         }
                     }
                     Cmd::AutoBitrate(_) => {}
+                    Cmd::LowLatency(enabled) => self.config.low_latency = enabled,
                     Cmd::RateSensitivity(sensitivity) => {
                         self.config.rate_sensitivity = sensitivity;
                         self.rate.set_sensitivity(sensitivity);
@@ -790,7 +812,7 @@ impl Pipeline {
             }
 
             let now = Instant::now();
-            let next_slot = next_due.checked_sub(interval / 4).unwrap_or(next_due);
+            let next_slot = earliest_slot(next_due, interval, self.config.low_latency);
             let timeout = if blocked {
                 Duration::from_millis(1)
             } else if has_frame && (dirty || force_key) {
@@ -985,8 +1007,8 @@ impl Pipeline {
                 }
             }
             let latency = rtt.max(self.shared.decode_latency().unwrap_or_default());
-            let limit = (latency.as_secs_f64() / interval.as_secs_f64()).ceil() as u64 + 2;
-            let held = self.shared.in_flight() >= limit.clamp(2, 16);
+            let limit = frame_limit(latency, interval, self.config.low_latency);
+            let held = self.shared.in_flight() >= limit;
             self.shared.set_blocked(held);
             if held {
                 window_held += 1;
@@ -1111,6 +1133,31 @@ mod tests {
         s.delivered_below.store(delivered, Ordering::Relaxed);
         s.last_decoded_us.store(1_000_000, Ordering::Relaxed);
         s
+    }
+
+    #[test]
+    fn early_capture_uses_one_slot_without_shifting_the_rate_clock() {
+        let start = Instant::now();
+        let interval = Duration::from_secs(1) / 60;
+        let captured = start + Duration::from_millis(9);
+        let due = start + interval;
+        assert!(earliest_slot(due, interval, false) > captured);
+        assert!(earliest_slot(due, interval, true) <= captured);
+        assert!(earliest_slot(due + interval, interval, true) > captured);
+        assert_eq!(
+            earliest_slot(due + interval * 60, interval, true),
+            start + interval * 60
+        );
+    }
+
+    #[test]
+    fn low_latency_keeps_enough_slots_to_cover_decode() {
+        let interval = Duration::from_millis(16);
+        assert_eq!(frame_limit(Duration::ZERO, interval, true), 2);
+        assert_eq!(frame_limit(Duration::from_millis(3), interval, true), 2);
+        assert_eq!(frame_limit(Duration::from_millis(3), interval, false), 3);
+        assert_eq!(frame_limit(Duration::from_millis(33), interval, true), 4);
+        assert_eq!(frame_limit(Duration::from_secs(1), interval, true), 16);
     }
 
     #[test]

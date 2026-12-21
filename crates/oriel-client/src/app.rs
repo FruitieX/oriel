@@ -181,11 +181,10 @@ pub fn run(
         },
         sink.clone(),
     );
-    session
-        .frames
-        .0
-        .lock()
-        .set_smoothing(crate::playout::Smoothing::parse(&e.smoothing));
+    session.frames.0.lock().set_smoothing(e.playout());
+    if e.low_latency {
+        session.send(ClientMsg::SetLowLatency { enabled: true });
+    }
     // Hosts before protocol 10 skip this.
     session.send(ClientMsg::SetAutoBitrate {
         enabled: e.auto_bitrate,
@@ -1331,11 +1330,16 @@ impl Viewer {
                 kbps: new.bitrate_kbps,
             });
         }
-        if old.smoothing != new.smoothing {
-            s.frames
-                .0
-                .lock()
-                .set_smoothing(crate::playout::Smoothing::parse(&new.smoothing));
+        if old.playout() != new.playout() {
+            s.frames.0.lock().set_smoothing(new.playout());
+        }
+        if old.low_latency != new.low_latency {
+            s.send(ClientMsg::SetLowLatency {
+                enabled: new.low_latency,
+            });
+            if let Some(gfx) = &mut self.gfx {
+                gfx.renderer.set_low_latency(new.low_latency);
+            }
         }
         if old.auto_bitrate != new.auto_bitrate {
             s.send(ClientMsg::SetAutoBitrate {
@@ -2330,7 +2334,7 @@ impl ApplicationHandler<UiEvent> for Viewer {
         // Android: "full screen" hides the status and navigation bars.
         #[cfg(target_os = "android")]
         crate::android::set_immersive(self.in_force.fullscreen);
-        let renderer = match Renderer::new(window.clone()) {
+        let renderer = match Renderer::new(window.clone(), self.in_force.low_latency) {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("cannot initialise rendering: {e:#}");
@@ -2488,7 +2492,11 @@ impl ApplicationHandler<UiEvent> for Viewer {
             UiEvent::FrameReady => {
                 self.frame_pending
                     .store(false, std::sync::atomic::Ordering::Release);
-                if self
+                if self.in_force.low_latency && self.gfx.is_some() && !self.occluded {
+                    // Already on the UI thread. Submit now instead of waiting
+                    // for the window system to schedule a redraw.
+                    self.draw();
+                } else if self
                     .session
                     .frames
                     .next_due()

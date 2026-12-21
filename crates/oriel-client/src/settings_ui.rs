@@ -831,16 +831,28 @@ fn video_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
                 &CAPTURE_CHOICES,
             );
         }
-        rows.choice(
+        rows.toggle(
             ui,
-            "Smoothness",
-            "Holds frames briefly so that uneven network delay (jitter) does not \
-             make motion stutter; adds that much latency",
-            |c| c.smoothing.clone(),
-            |c, v| c.smoothing = v,
-            |h| &mut h.smoothing,
-            &SMOOTHING_CHOICES,
+            "Low latency",
+            "Show frames immediately",
+            "For fast Wi-Fi or Ethernet. Bypasses Smoothness, reduces the host's frame queue \
+             and prefers immediate display. May cause tearing or stutter on uneven links.",
+            |c| c.low_latency,
+            |c, v| c.low_latency = v,
+            |h| &mut h.low_latency,
         );
+        if !rows.config.effective(rows.host).low_latency {
+            rows.choice(
+                ui,
+                "Smoothness",
+                "Holds frames briefly so that uneven network delay (jitter) does not \
+             make motion stutter; adds that much latency",
+                |c| c.smoothing.clone(),
+                |c, v| c.smoothing = v,
+                |h| &mut h.smoothing,
+                &SMOOTHING_CHOICES,
+            );
+        }
         rows.row(
             ui,
             "Frame rate",

@@ -24,6 +24,8 @@ pub struct ClientConfig {
     /// How readily automatic bitrate cuts: "quick", "balanced" or
     /// "tolerant" (see [`RATE_SENSITIVITIES`]).
     pub rate_sensitivity: String,
+    /// Bypass smoothing and prefer immediate presentation.
+    pub low_latency: bool,
     /// Hold frames briefly to even out network jitter: "off" (lowest
     /// latency), "auto", or milliseconds.
     pub smoothing: String,
@@ -102,6 +104,7 @@ pub struct HostPrefs {
     pub bitrate_kbps: Option<u32>,
     pub auto_bitrate: Option<bool>,
     pub rate_sensitivity: Option<String>,
+    pub low_latency: Option<bool>,
     pub smoothing: Option<String>,
     pub pyrowave_kbps: Option<u32>,
     pub full_chroma: Option<bool>,
@@ -153,6 +156,7 @@ pub struct Effective {
     pub bitrate_kbps: u32,
     pub auto_bitrate: bool,
     pub rate_sensitivity: String,
+    pub low_latency: bool,
     pub smoothing: String,
     pub pyrowave_kbps: u32,
     pub full_chroma: bool,
@@ -185,6 +189,14 @@ pub struct Effective {
 }
 
 impl Effective {
+    pub(crate) fn playout(&self) -> crate::playout::Smoothing {
+        if self.low_latency {
+            crate::playout::Smoothing::Off
+        } else {
+            crate::playout::Smoothing::parse(&self.smoothing)
+        }
+    }
+
     pub fn mouse_mode(&self) -> MouseMode {
         match self.mouse.as_str() {
             "desktop" => MouseMode::Absolute,
@@ -369,6 +381,7 @@ impl Default for ClientConfig {
             bitrate_kbps: 50_000,
             auto_bitrate: true,
             rate_sensitivity: "balanced".into(),
+            low_latency: false,
             smoothing: "auto".into(),
             max_fps: 120,
             codecs: vec!["hevc".into(), "h264".into()],
@@ -418,6 +431,7 @@ impl ClientConfig {
                 .rate_sensitivity
                 .clone()
                 .unwrap_or_else(|| self.rate_sensitivity.clone()),
+            low_latency: h.low_latency.unwrap_or(self.low_latency),
             smoothing: h
                 .smoothing
                 .clone()
@@ -582,6 +596,20 @@ impl ClientConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_latency_preserves_smoothing_and_respects_host_overrides() {
+        use crate::playout::Smoothing;
+        let mut c: ClientConfig = toml::from_str("").unwrap();
+        assert_eq!(c.effective(None).playout(), Smoothing::Auto);
+        c.low_latency = true;
+        c.host_mut("pc").smoothing = Some("35".into());
+        assert_eq!(c.effective(Some("pc")).playout(), Smoothing::Off);
+        c.host_mut("pc").low_latency = Some(false);
+        let c: ClientConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(c.effective(Some("pc")).playout(), Smoothing::parse("35"));
+        assert_eq!(c.effective(Some("other")).playout(), Smoothing::Off);
+    }
 
     #[test]
     fn host_overrides() {

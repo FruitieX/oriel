@@ -169,6 +169,7 @@ pub async fn run(
                 // The client turns it on with SetAutoBitrate right after.
                 auto_bitrate: false,
                 rate_sensitivity: Default::default(),
+                low_latency: false,
             },
             shared.clone(),
             test.clone(),
@@ -591,6 +592,9 @@ pub async fn run(
                         let _ = cmd_tx.send(Cmd::GraphicsCapture(enabled));
                     }
                     Some(ClientMsg::SetAutoBitrate { enabled }) => { let _ = cmd_tx.send(Cmd::AutoBitrate(enabled)); }
+                    Some(ClientMsg::SetLowLatency { enabled }) => {
+                        let _ = cmd_tx.send(Cmd::LowLatency(enabled));
+                    }
                     Some(ClientMsg::SetRateSensitivity { sensitivity }) => {
                         let _ = cmd_tx.send(Cmd::RateSensitivity(sensitivity));
                     }

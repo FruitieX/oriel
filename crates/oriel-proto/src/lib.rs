@@ -24,7 +24,7 @@ pub const ALPN: &[u8] = b"oriel/1";
 /// when it only checks whether the host is up.
 pub const PROBE_REASON: &[u8] = b"probe";
 
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 pub const DEFAULT_PORT: u16 = 48600;
 /// Upper bound for a single control/input message.
 pub const MAX_MESSAGE_LEN: usize = 32 * 1024 * 1024;
@@ -230,6 +230,10 @@ pub enum ClientMsg {
     /// streamed (macOS hosts), so the desktop's windows are on it; sent
     /// after `StartStream` (hosts start without).
     SetMirror {
+        enabled: bool,
+    },
+    /// Keep one fewer spare frame in flight on a low-jitter link.
+    SetLowLatency {
         enabled: bool,
     },
 }

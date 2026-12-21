@@ -126,6 +126,9 @@ enum Command {
         /// PyroWave bitrate in kbit/s.
         #[arg(long)]
         pyrowave_bitrate: Option<u32>,
+        /// Bypass smoothing and prefer immediate presentation on fast links.
+        #[arg(long)]
+        low_latency: bool,
         /// Decode on the CPU.
         #[arg(long)]
         software_decode: bool,
@@ -397,6 +400,7 @@ fn run() -> Result<()> {
             bitrate,
             codec,
             pyrowave_bitrate,
+            low_latency,
             software_decode,
             no_audio,
             input_only,
@@ -411,7 +415,8 @@ fn run() -> Result<()> {
         } => {
             let mut file = oriel_client::config::ClientConfig::load(&paths)?;
             // Flags override this host's settings for this run only.
-            let flags = !codec.is_empty()
+            let flags = low_latency
+                || !codec.is_empty()
                 || bitrate.is_some()
                 || fps.is_some()
                 || pyrowave_bitrate.is_some()
@@ -423,6 +428,9 @@ fn run() -> Result<()> {
                 || menu_shortcut.is_some();
             {
                 let h = file.host_mut(&host);
+                if low_latency {
+                    h.low_latency = Some(true);
+                }
                 if let Some(first) = codec.first() {
                     let auto = codec.iter().any(|c| matches!(c, CodecArg::Auto));
                     h.codec = Some(
@@ -491,6 +499,7 @@ fn run() -> Result<()> {
                     &host,
                     options.settings,
                     options.hardware_decode,
+                    options.config.effective(Some(&host)),
                     Duration::from_secs(secs),
                 ));
             }

@@ -61,7 +61,11 @@ window while frames are already queuing.
 
 The host encodes a frame only when the screen changed, the frame-rate slot
 has come, and fewer than `ceil(RTT / frame interval) + 2` frames are
-unacknowledged. Acknowledgement is the client's `FrameAck` datagram after
+unacknowledged. With `SetLowLatency` (protocol 22), the spare allowance
+drops from two frames to one. Both modes clamp the window to 2–16 frames.
+At 60 fps or above, low latency lets a fresh capture use its slot up to
+one interval early. Each send still advances the clock by a full interval.
+Acknowledgement is the client's `FrameAck` datagram after
 decoding (QUIC acks can be delayed by up to 25 ms) or the stream completing.
 Skipped changes are not lost: the capturer keeps the latest image and it is
 encoded at the next opportunity. Encoders run with no B-frames and an
@@ -182,7 +186,9 @@ client's size; the built-in display has only 16:10 modes.
 The decoder thread prefers VAAPI (Linux), D3D11VA (Windows) or VideoToolbox
 (macOS) and queues decoded frames for playout. Automatic smoothing uses
 the 95th percentile of excess delay over the last second, capped at 25 ms.
-At each redraw the newest due frame wins. On Linux with Vulkan, VAAPI
+At each redraw the newest due frame wins. Low latency bypasses playout
+delay and draws on the frame notification. It prefers Immediate over
+Mailbox when the surface supports both, falling back to FIFO when needed. On Linux with Vulkan, VAAPI
 frames stay on the GPU: each is mapped to DRM PRIME (which waits for the
 decode) and its NV12 planes are imported into wgpu as DMA-BUF textures,
 once per decoder surface; the renderer holds the last three shown frames so

@@ -697,7 +697,7 @@ impl Launcher {
                 return;
             }
         };
-        let renderer = match Renderer::new(window.clone()) {
+        let renderer = match Renderer::new(window.clone(), false) {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("cannot initialise rendering: {e:#}");

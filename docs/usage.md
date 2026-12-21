@@ -53,6 +53,13 @@ app in more detail.
   original round-trip-based behaviour. NVENC, Quick Sync and x264 change the
   bitrate on the fly; other encoders are reopened (a keyframe), at most
   every 2 s. PyroWave keeps its own fallback to HEVC.
+- **Low latency** (Settings → Video) is for Ethernet and fast, stable
+  Wi-Fi. It bypasses Smoothness, submits the latest frame as soon as it
+  is ready and prefers immediate display where supported. This can cause
+  tearing. An updated host also allows one fewer frame in flight, which
+  can make stutter more visible on uneven links. Automatic bitrate and
+  loss recovery stay available. Switch it off to restore your Smoothness
+  choice, or try it for one connection with `oriel connect HOST --low-latency`.
 - Smoothness (Settings → Video) defaults to Automatic for new settings.
   It adds 0–25 ms of buffering as jitter changes. Off shows the newest
   frame immediately. Fixed buffers of 10–100 ms remain available. Saved

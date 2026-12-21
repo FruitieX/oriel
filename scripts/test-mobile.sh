@@ -2,7 +2,7 @@
 # Linux, inside nix develop. Shape only the private namespace's loopback.
 # ORIEL_BIN and CLIENT_BIN can point at different builds for compatibility tests.
 set -euo pipefail
-exec unshare -Urn bash -eu -o pipefail <<'ISOLATED'
+exec unshare -Urn bash -eu -o pipefail -s -- "$@" <<'ISOLATED'
 ip link set lo mtu 1500 up
 # Drop individual packets, not whole UDP segmentation batches.
 export ORIEL_DEBUG_NO_GSO=1
@@ -21,11 +21,14 @@ sleep 1
 # Separate the return path so video cannot queue its own acknowledgements.
 tc qdisc add dev lo root handle 1: prio bands 2 priomap 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
 tc filter add dev lo parent 1: protocol ip u32 match ip sport 48611 0xffff flowid 1:1
-tc qdisc add dev lo parent 1:2 netem delay 15ms
+delay=15ms
+if [[ ${SCENARIO:-loss} == lan ]]; then delay=1ms; fi
+tc qdisc add dev lo parent 1:2 netem delay "$delay"
 shape() {
-    tc qdisc replace dev lo parent 1:1 handle 10: netem limit 128 delay 15ms "${2:-0ms}" loss "${3:-0%}" rate "$1" seed 42
+    tc qdisc replace dev lo parent 1:1 handle 10: netem limit 128 delay "$delay" "${2:-0ms}" loss "${3:-0%}" rate "$1" seed 42
 }
 case ${SCENARIO:-loss} in
+    lan) shape 1gbit ;;
     clean) shape 50mbit ;;
     loss) shape 50mbit 0ms "${LOSS:-1%}" ;;
     jitter) shape 50mbit 5ms
@@ -39,7 +42,7 @@ case ${SCENARIO:-loss} in
     *) exit 2 ;;
 esac
 "$client" connect mobile --codec h264 --software-decode --no-audio --fps 60 \
-    --bitrate "${KBPS:-20000}" --headless "${SECONDS_EACH:-15}"
+    --bitrate "${KBPS:-20000}" --headless "${SECONDS_EACH:-15}" "$@"
 if [[ -n ${shaper:-} ]]; then
     wait "$shaper"
     unset shaper
