@@ -732,6 +732,7 @@ impl Pipeline {
                                 *enc = new;
                                 force_key = true;
                             }
+                            enc_kbps = kbps;
                         }
                     }
                     Cmd::Bitrate(_) => {}
@@ -749,6 +750,7 @@ impl Pipeline {
                                 *enc = new;
                                 force_key = true;
                             }
+                            enc_kbps = kbps;
                         }
                     }
                     Cmd::AutoBitrate(_) => {}

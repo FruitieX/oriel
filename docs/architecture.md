@@ -54,10 +54,16 @@ The server uses Quinn's BBR congestion controller so that isolated losses
 do not repeatedly cut the transport window on radio links. While video
 arrives, the client reports delivery every 50 ms. The host samples every
 100 ms and remembers the highest recent rate delivered without congestion
-for up to ten seconds to accelerate recovery. Automatic bitrate also
-paces against the recent minimum RTT or minimum decode turnaround,
-whichever is longer. This keeps a sudden RTT spike from expanding the
-window while frames are already queuing.
+for up to ten seconds to accelerate recovery. With fresh delivery reports,
+Balanced and Tolerant require a growing or elevated video queue before
+cutting for packet loss or slow frame acknowledgements. A quiet sample
+can include losses from a previous burst, and frame acknowledgements also
+wait for decoding. ECN marks still trigger an immediate cut. Without fresh
+reports the host falls back to transport and frame acknowledgements.
+
+Automatic bitrate also paces against the recent minimum RTT or minimum
+decode turnaround, whichever is longer. This keeps a sudden RTT spike
+from expanding the window while frames are already queuing.
 
 The host encodes a frame only when the screen changed, the frame-rate slot
 has come, and fewer than `ceil(RTT / frame interval) + 2` frames are

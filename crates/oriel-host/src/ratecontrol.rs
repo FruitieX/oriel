@@ -18,7 +18,8 @@
 //!   client's uplink, often the worse half of a mobile link) does not
 //!   carry video. A queue filling up shows as a delay that climbs steadily
 //!   (the trend); jitter scatters around a flat line.
-//! - Loss counts only with a queue: loss on a steady delay is radio noise.
+//! - Loss and waits for frame acknowledgements need a growing or elevated
+//!   queue when the client reports delivery.
 //! - ECN congestion marks (QUIC counts them as congestion events without
 //!   losses) cut without waiting: a router said it is filling up.
 //! - While frames wait and the link carries well under the target, a cut
@@ -265,8 +266,16 @@ impl RateControl {
         // A retransmission can hold up a few frames. A shrinking queue
         // without backpressure is already recovering.
         let delayed = queue > margin && (s.blocked || oneway.is_none_or(|d| d.trend_us_per_s >= 0));
+        // QUIC can declare losses from an earlier burst in a nearly idle
+        // sample, and frame acknowledgements also wait for decoding. Trust
+        // fresh video timing over either signal on a clear forward path.
+        let pressure = rising || delayed;
         let lossy = s.loss >= p.loss
-            && (!p.signals || s.loss >= p.heavy_loss || rising || queue > margin / 2);
+            && if oneway.is_some() {
+                pressure
+            } else {
+                !p.signals || s.loss >= p.heavy_loss || queue > margin / 2
+            };
         let ecn = p.signals && s.ecn_marked;
         let cause = if lossy {
             Some(Cause::Loss)
@@ -276,7 +285,7 @@ impl RateControl {
             Some(Cause::Delay)
         } else if rising {
             Some(Cause::Rising)
-        } else if s.blocked {
+        } else if s.blocked && oneway.is_none() {
             Some(Cause::Blocked)
         } else {
             None
@@ -297,9 +306,9 @@ impl RateControl {
         // well under the target: that was its capacity, cut to it in one
         // go. (What the encoder produced is no measure here: frames held
         // back are never encoded.)
-        let carried = oneway
-            .map(|d| d.delivered_kbps as f32)
-            .filter(|&k| k > 0.0 && k < self.target_kbps as f32 * 0.9 && (s.blocked || rising));
+        let carried = oneway.map(|d| d.delivered_kbps as f32).filter(|&k| {
+            k > 0.0 && k < self.target_kbps as f32 * 0.9 && ((s.blocked && delayed) || rising)
+        });
 
         let old = self.target_kbps;
         if self
@@ -583,6 +592,45 @@ mod tests {
             ..clean(25, 45_000.0)
         };
         assert!(matches!(after_settling(full), Some((_, Some(Cause::Loss)))));
+    }
+
+    #[test]
+    fn clear_forward_path_survives_loss_bursts_and_slow_frame_acks() {
+        for sensitivity in [RateSensitivity::Balanced, RateSensitivity::Tolerant] {
+            let t0 = Instant::now();
+            let mut rc = RateControl::new(50_000, sensitivity, t0);
+            for n in 1..=12 {
+                let s = if n <= 6 {
+                    Sample {
+                        loss: 0.4,
+                        delivery: Some(DeliveryReport {
+                            frames: 3,
+                            queue_us: 600,
+                            trend_us_per_s: 0,
+                            delivered_kbps: 0,
+                        }),
+                        ..clean(2, 1_500.0)
+                    }
+                } else {
+                    Sample {
+                        blocked: true,
+                        delivery: report(5, 36, 16_000),
+                        ..clean(2, 13_000.0)
+                    }
+                };
+                assert_eq!(rc.update(t0 + Duration::from_millis(n * 100), s), None);
+            }
+            // Loss still cuts immediately when delivery starts falling behind.
+            let congested = Sample {
+                loss: 0.4,
+                delivery: report(18, 100, 30_000),
+                ..clean(2, 45_000.0)
+            };
+            assert!(matches!(
+                rc.update(t0 + Duration::from_millis(1300), congested),
+                Some((_, Some(Cause::Loss)))
+            ));
+        }
     }
 
     #[test]
