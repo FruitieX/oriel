@@ -337,6 +337,8 @@ pub async fn run(
         // The client's microphone, set up when its first packet arrives.
         let mut mic: Option<oriel_audio::Player> = None;
         let mut mic_failed = false;
+        let mut last_log = std::time::Instant::now();
+        let mut lost_at_log = 0;
         while let Ok(bytes) = datagram_conn.read_datagram().await {
             match oriel_proto::decode(&bytes) {
                 Ok(Datagram::Microphone { seq, data }) => {
@@ -359,6 +361,26 @@ pub async fn run(
                 Ok(Datagram::FrameAck { seq, .. }) => datagram_shared.decoded(seq),
                 Ok(Datagram::Delivery(report)) => {
                     *datagram_shared.delivery.lock() = Some((std::time::Instant::now(), report));
+                }
+                Ok(Datagram::ReceivedDatagrams(received))
+                    if last_log.elapsed() >= Duration::from_secs(10) =>
+                {
+                    let stats = datagram_conn.stats();
+                    // Cumulative counters, not a loss fraction: the client
+                    // sampled earlier and packets can still be in flight.
+                    if stats.path.lost_packets > lost_at_log {
+                        tracing::info!(
+                            sent_udp = stats.udp_tx.datagrams,
+                            received_udp = received,
+                            sent_quic = stats.path.sent_packets,
+                            lost_quic = stats.path.lost_packets,
+                            lost_bytes = stats.path.lost_bytes,
+                            rtt = ?stats.path.rtt,
+                            "stream transport totals"
+                        );
+                        lost_at_log = stats.path.lost_packets;
+                    }
+                    last_log = std::time::Instant::now();
                 }
                 Ok(Datagram::Gamepad { pad, seq, state }) => {
                     let _ = datagram_pads.send(crate::gamepad::Cmd::State { pad, seq, state });
@@ -746,13 +768,11 @@ async fn send_frame(
     let shared = shared.clone();
     tokio::spawn(async move {
         let result: Result<()> = async {
-            let prefix = if protect {
-                let prefix = oriel_proto::fec::header(header, data.len())?;
+            let protected_size = protect.then_some(data.len());
+            if protect {
                 data.extend_from_slice(&oriel_proto::fec::parity(&data));
-                prefix
-            } else {
-                oriel_proto::encode_framed(&header)?
-            };
+            }
+            let prefix = oriel_proto::fec::header(header, protected_size, crate::host_us())?;
             stream.write_all(&prefix).await?;
             stream.write_all(&data).await?;
             stream.finish()?;

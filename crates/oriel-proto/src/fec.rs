@@ -12,27 +12,43 @@ const STRIPE: usize = 1500;
 // Bound redundancy to 12.5% and speculative allocation on the receiver.
 pub const SIZES: Range<usize> = 8 * STRIPE..4 * 1024 * 1024;
 
-pub fn header(frame: FrameHeader, size: usize) -> Result<Vec<u8>, ProtoError> {
-    encode_framed(&(frame, TAG, size as u32))
+// Protocol 23 appends the time the frame entered QUIC, after any XOR
+// metadata. Older peers ignore the trailing fields in the framed prefix.
+const SENT: [u8; 4] = *b"SNT1";
+
+pub fn header(
+    frame: FrameHeader,
+    protected_size: Option<usize>,
+    sent_us: u64,
+) -> Result<Vec<u8>, ProtoError> {
+    match protected_size {
+        Some(size) => encode_framed(&(frame, TAG, size as u32, SENT, sent_us)),
+        None => encode_framed(&(frame, SENT, sent_us)),
+    }
 }
 
-pub fn parse(bytes: &[u8]) -> Result<(FrameHeader, Option<Picture>), ProtoError> {
-    let (frame, extension) = postcard::take_from_bytes::<FrameHeader>(bytes)?;
-    if let Some(encoded_size) = extension.strip_prefix(&TAG) {
-        let size = decode::<u32>(encoded_size)? as usize;
+pub fn parse(bytes: &[u8]) -> Result<(FrameHeader, Option<Picture>, u64), ProtoError> {
+    let (frame, mut extension) = postcard::take_from_bytes::<FrameHeader>(bytes)?;
+    let picture = if let Some(encoded_size) = extension.strip_prefix(&TAG) {
+        let (size, rest) = postcard::take_from_bytes::<u32>(encoded_size)?;
+        extension = rest;
+        let size = size as usize;
         if !SIZES.contains(&size) {
             return Err(ProtoError::TooLarge(size));
         }
         let total = size + STRIPE;
-        return Ok((
-            frame,
-            Some(Picture {
-                bytes: vec![0; total],
-                missing: std::iter::once(0..total).collect(),
-            }),
-        ));
-    }
-    Ok((frame, None))
+        Some(Picture {
+            bytes: vec![0; total],
+            missing: std::iter::once(0..total).collect(),
+        })
+    } else {
+        None
+    };
+    let sent_us = match extension.strip_prefix(&SENT) {
+        Some(timestamp) => decode::<u64>(timestamp)?,
+        None => frame.capture_us.saturating_add(frame.encode_us as u64),
+    };
+    Ok((frame, picture, sent_us))
 }
 
 pub fn parity(data: &[u8]) -> [u8; STRIPE] {
@@ -128,15 +144,38 @@ mod tests {
     #[test]
     fn old_header_and_unprotected_payload() {
         let bytes = encode_framed(&frame()).unwrap();
-        let (h, picture) = parse(&bytes[4..]).unwrap();
+        let (h, picture, sent) = parse(&bytes[4..]).unwrap();
         assert_eq!(h, frame());
         assert!(picture.is_none());
+        assert_eq!(sent, 7);
+        let old = encode_framed(&(frame(), TAG, 15000u32)).unwrap();
+        let (_, picture, sent) = parse(&old[4..]).unwrap();
+        assert!(picture.is_some());
+        assert_eq!(sent, 7);
+    }
+
+    #[test]
+    fn send_time_preserves_the_original_header_and_parity_size() {
+        for size in [None, Some(15000)] {
+            let bytes = header(frame(), size, 8007).unwrap();
+            let (h, picture, sent) = parse(&bytes[4..]).unwrap();
+            assert_eq!(h, frame());
+            assert_eq!(picture.is_some(), size.is_some());
+            assert_eq!(sent, 8007);
+            assert_eq!(decode::<FrameHeader>(&bytes[4..]).unwrap(), h);
+            if size.is_some() {
+                assert_eq!(
+                    decode::<(FrameHeader, [u8; 4], u32)>(&bytes[4..]).unwrap(),
+                    (h, TAG, 15000)
+                );
+            }
+        }
     }
 
     #[test]
     fn bounds_declared_size_before_allocating() {
         for size in [0, SIZES.start - 1, SIZES.end, u32::MAX as usize] {
-            let bytes = header(frame(), size).unwrap();
+            let bytes = header(frame(), Some(size), 7).unwrap();
             assert!(parse(&bytes[4..]).is_err());
         }
     }
@@ -144,7 +183,7 @@ mod tests {
     #[test]
     fn multiple_holes_need_retransmission_before_repair() {
         let data: Vec<_> = (0..15_007).map(|i| (i * 17) as u8).collect();
-        let h = header(frame(), data.len()).unwrap();
+        let h = header(frame(), Some(data.len()), 7).unwrap();
         let mut pic = parse(&h[4..]).unwrap().1.unwrap();
         assert_eq!(
             pic.push(data.len(), &parity(&data)),
@@ -159,7 +198,7 @@ mod tests {
     #[test]
     fn recovers_one_packet_even_across_stripes() {
         let data: Vec<_> = (0..30_127).map(|i| (i * 13) as u8).collect();
-        let h = header(frame(), data.len()).unwrap();
+        let h = header(frame(), Some(data.len()), 7).unwrap();
         let p = parity(&data);
         for start in [0, 1440, 9999, data.len() - STRIPE] {
             let mut pic = parse(&h[4..]).unwrap().1.unwrap();
@@ -178,7 +217,7 @@ mod tests {
     #[test]
     fn waits_for_retransmission_and_does_not_need_parity_for_intact_frames() {
         let data = vec![42; 15_000];
-        let h = header(frame(), data.len()).unwrap();
+        let h = header(frame(), Some(data.len()), 7).unwrap();
         let mut pic = parse(&h[4..]).unwrap().1.unwrap();
         assert_eq!(pic.push(16_500, &[0]), None);
         assert_eq!(pic.push(3000, &data[3000..]), Some(Progress::Waiting));

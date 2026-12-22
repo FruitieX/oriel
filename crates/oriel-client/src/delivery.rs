@@ -54,9 +54,15 @@ impl Default for DeliveryTracker {
 impl DeliveryTracker {
     /// Frame `header` (`bytes` long) started arriving at `started_us` (µs
     /// on any steady local clock) and was in full at `at`.
-    pub fn arrived(&mut self, header: &FrameHeader, bytes: usize, started_us: i64, at: Instant) {
-        let sent = header.capture_us as i64 + header.encode_us as i64;
-        let delay = started_us - sent;
+    pub fn arrived(
+        &mut self,
+        header: &FrameHeader,
+        sent_us: u64,
+        bytes: usize,
+        started_us: i64,
+        at: Instant,
+    ) {
+        let delay = started_us.saturating_sub(sent_us as i64);
         // The frames after a keyframe wait behind it: no baseline.
         if !header.keyframe {
             while self.lows.back().is_some_and(|&(_, d)| d >= delay) {
@@ -183,7 +189,14 @@ mod tests {
             let sent = 5_000_000_000 + n * 10_000;
             let arrive_us = n as i64 * 10_000 + 20_000 + extra(n);
             let at = t0 + Duration::from_micros(arrive_us as u64);
-            d.arrived(&header(n, sent), bytes, arrive_us, at);
+            // Host scheduling adds up to 8 ms before send. It must not count as queueing.
+            d.arrived(
+                &header(n, sent - n.min(8) * 1000),
+                sent,
+                bytes,
+                arrive_us,
+                at,
+            );
             if let Some(r) = d.report(at) {
                 last = Some(r);
             }

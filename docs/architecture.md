@@ -36,7 +36,11 @@ Streams:
   sequentially because inter-coded video must be decoded in order. With
   protocol 21 or newer, the host can append a 1500-byte XOR parity stripe
   after the payload. A tagged extension after the unchanged frame header
-  carries the original length. Older clients receive ordinary frames.
+  carries the original length. Protocol 23 appends a send timestamp after
+  any parity metadata. It is sampled just before the first QUIC write, so
+  waiting for a capture slot or preparing a frame cannot look like network
+  queueing. Older clients ignore the timestamp. For older hosts the client
+  estimates send time from capture time plus encode duration.
   For two seconds after packet loss, frames from 12,000 bytes up to
   (excluding) 4 MiB get parity while recent delivery reports show less
   than 25 ms of queuing. The receiver reads protected payloads by QUIC
@@ -49,6 +53,13 @@ Streams:
   client→host.
 
 ## Pacing
+
+The client requests up to 2 MiB of UDP receive space for bursts of video
+before Quinn reads the socket. Direct and relayed connections use the
+same tuning. Protocol 23 clients report cumulative received UDP datagrams
+once a second. After new QUIC losses the host logs transport totals at most
+once per ten seconds. Compare changes over several reports. Datagrams still
+in flight contribute to the gap, and QUIC can mark a delayed packet lost.
 
 The server uses Quinn's BBR congestion controller so that isolated losses
 do not repeatedly cut the transport window on radio links. While video
@@ -191,7 +202,10 @@ client's size; the built-in display has only 16:10 modes.
 
 The decoder thread prefers VAAPI (Linux), D3D11VA (Windows) or VideoToolbox
 (macOS) and queues decoded frames for playout. Automatic smoothing uses
-the 95th percentile of excess delay over the last second, capped at 25 ms.
+the 95th percentile of excess capture-to-decode time over the last second,
+capped at 25 ms. When the central 90% of those times span at most 3 ms,
+the target falls to zero even if a much faster frame set the baseline.
+After a second without frames, automatic smoothing starts again at zero.
 At each redraw the newest due frame wins. Low latency bypasses playout
 delay and draws on the frame notification. It prefers Immediate over
 Mailbox when the surface supports both, falling back to FIFO when needed. On Linux with Vulkan, VAAPI

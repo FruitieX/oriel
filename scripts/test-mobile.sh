@@ -48,5 +48,7 @@ if [[ -n ${shaper:-} ]]; then
     unset shaper
 fi
 tc -s qdisc show dev lo
-grep -E 'automatic bitrate cut|frame send failed' "$out/host.log" || true
+# Socket drops happen after netem. Distinguish them from shaped loss.
+nstat -asz | grep -E '^Udp(RcvbufErrors|SndbufErrors)' || true
+grep -E 'automatic bitrate cut|frame send failed|stream transport totals' "$out/host.log" || true
 ISOLATED

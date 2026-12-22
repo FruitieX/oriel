@@ -24,7 +24,7 @@ pub const ALPN: &[u8] = b"oriel/1";
 /// when it only checks whether the host is up.
 pub const PROBE_REASON: &[u8] = b"probe";
 
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 pub const DEFAULT_PORT: u16 = 48600;
 /// Upper bound for a single control/input message.
 pub const MAX_MESSAGE_LEN: usize = 32 * 1024 * 1024;
@@ -500,9 +500,12 @@ pub enum Datagram {
     },
     /// Client → host, every 50 ms while video arrives: how it arrives,
     /// for automatic bitrate. One-way delays are when a frame's first bytes
-    /// reach the client minus the host's send time (`capture_us +
-    /// encode_us`); the clocks' offset cancels out of everything here.
+    /// reach the client minus the host's send time. Older hosts use
+    /// capture plus encode time. The clocks' offset cancels out.
     Delivery(DeliveryReport),
+    /// Client → host: cumulative UDP datagrams received by Quinn. Only
+    /// for diagnostics, since packets in flight skew a single sample.
+    ReceivedDatagrams(u64),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

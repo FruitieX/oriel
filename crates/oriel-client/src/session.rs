@@ -383,6 +383,13 @@ pub fn start(
                 let (since, what) = reading.lock().clone();
                 let stats = conn.stats();
                 let path = stats.path;
+                // Once per second, including quiet periods when the host
+                // can compare totals with few packets in flight.
+                if let Ok(bytes) =
+                    oriel_proto::encode(&Datagram::ReceivedDatagrams(stats.udp_rx.datagrams))
+                {
+                    let _ = conn.send_datagram(bytes.into());
+                }
                 // A still screen sends nothing: only a stream that stops
                 // midway is a stall. Waiting for streams is logged at
                 // debug, with the link's state either way.
@@ -447,7 +454,7 @@ pub fn start(
                         continue;
                     }
                 };
-                let Ok((header, mut protected)) = fec::parse(&prefix) else {
+                let Ok((header, mut protected, sent_us)) = fec::parse(&prefix) else {
                     continue;
                 };
                 at(format!(
@@ -516,7 +523,7 @@ pub fn start(
                     tokio::time::sleep(Duration::from_secs_f64(secs)).await;
                 }
                 let now = Instant::now();
-                delivery.arrived(&header, data.len(), started_us, now);
+                delivery.arrived(&header, sent_us, data.len(), started_us, now);
                 // Hosts before protocol 17 ignore it.
                 if let Some(report) = delivery.report(now)
                     && let Ok(bytes) = oriel_proto::encode(&Datagram::Delivery(report))

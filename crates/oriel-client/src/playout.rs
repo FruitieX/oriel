@@ -120,7 +120,7 @@ impl<T> Playout<T> {
         } else {
             1000
         };
-        if self.smoothing != Smoothing::Off && self.due_us(capture_us) < now_us - tolerance {
+        if !self.delay().is_zero() && self.due_us(capture_us) < now_us - tolerance {
             self.late += 1;
         }
         // In capture order, should frames ever arrive out of it.
@@ -142,6 +142,9 @@ impl<T> Playout<T> {
             .map(|(_, t)| t - base)
             .collect();
         if excess.len() < 10 {
+            if excess.len() == 1 {
+                self.auto_delay_us = 0.0;
+            }
             return;
         }
         excess.sort_unstable();
@@ -149,7 +152,11 @@ impl<T> Playout<T> {
         // much interactive latency we trade for smoother motion, even
         // while a network queue is draining.
         let p95 = excess[(excess.len() - 1) * 95 / 100];
-        let target = if p95 <= AUTO_FLOOR_US {
+        // A single unusually fast frame can put the five-second minimum
+        // far below every current frame. Only buffer when recent frames
+        // actually vary, retaining the original deadline for jitter.
+        let p05 = excess[excess.len() / 20];
+        let target = if p95 - p05 <= AUTO_FLOOR_US {
             0.0
         } else {
             (p95 + 500).min(25_000) as f64
@@ -286,6 +293,26 @@ mod tests {
         }
         assert_eq!(p.delay(), Duration::ZERO);
         assert_eq!(p.take_counts(), (200, 0));
+    }
+
+    #[test]
+    fn auto_ignores_a_single_fast_frame_and_resets_after_idle() {
+        let mut p = Playout::new(Smoothing::Auto);
+        let mut push = |n: u64, transit| {
+            let at = p.epoch + Duration::from_micros(n * FRAME_US + transit);
+            p.push(n * FRAME_US, at, n);
+            p.pop_due(at);
+            p.delay()
+        };
+        for n in 0..60 {
+            push(n, if n == 30 { 1_000 } else { 11_000 });
+        }
+        assert_eq!(push(60, 11_000), Duration::ZERO);
+        for n in 61..90 {
+            push(n, 11_000 + n % 2 * 8000);
+        }
+        assert!(push(90, 11_000) > Duration::ZERO);
+        assert_eq!(push(200, 11_000), Duration::ZERO);
     }
 
     #[test]
