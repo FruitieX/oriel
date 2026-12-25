@@ -17,6 +17,8 @@ pub const RED: Color32 = Color32::from_rgb(0xe0, 0x6c, 0x75);
 
 /// Dark, rounded, a little roomier than egui's default.
 pub fn style(ctx: &egui::Context) {
+    // Ctrl +/-/0 are for the host, not for resizing our own UI.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG;
     visuals.window_fill = CARD;
@@ -190,5 +192,41 @@ pub fn paint_logo(painter: &egui::Painter, rect: egui::Rect) {
     ];
     for (pos, color) in panes {
         painter.rect_filled(egui::Rect::from_min_size(pos, vec2(half, half)), 2, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::Key;
+
+    /// The zoom factor after pressing Ctrl/Cmd and `key`.
+    fn zoom_after(ctx: &egui::Context, key: Key) -> f32 {
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |_| {}).textures_delta.clear();
+        // A new zoom factor applies from the next pass.
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        ctx.zoom_factor()
+    }
+
+    #[test]
+    fn keyboard_does_not_zoom_the_ui() {
+        for key in [Key::Plus, Key::Equals, Key::Minus] {
+            // egui's default does zoom, so the key press is a real one.
+            assert_ne!(zoom_after(&egui::Context::default(), key), 1.0, "{key:?}");
+            let ctx = egui::Context::default();
+            super::style(&ctx);
+            assert_eq!(zoom_after(&ctx, key), 1.0, "{key:?}");
+        }
     }
 }
