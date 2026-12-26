@@ -19,7 +19,7 @@ oriel-clipboard = { path = "crates/oriel-clipboard" }
 oriel-sck = { path = "crates/oriel-sck" }
 
 anyhow = "=1.0.105"
-thiserror = "=2.0.21"
+thiserror = "=2.0.24"
 bytes = "=1.12.2"
 serde = { version = "=1.0.230", features = ["derive"] }
 postcard = { version = "=1.2.0", features = ["use-std"] }
