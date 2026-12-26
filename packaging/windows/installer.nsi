@@ -5,12 +5,17 @@
 ; app, the hosting service (starts at boot; also shares the sign-in, lock
 ; and UAC screens), the firewall rule, Start-menu shortcuts and starting
 ; the tray app at sign-in. Settings, identity and pairings are kept on
-; upgrade and uninstall.
+; upgrade and uninstall. An upgrade starts from the folder and components
+; installed before.
+;
+; The app updates itself with `/S /RESTART`: no pages, and the app is
+; opened again at the end.
 
 Unicode true
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "Sections.nsh"
+!include "FileFunc.nsh"
 !include "x64.nsh"
 
 !ifndef VERSION | PAYLOAD | REPO | OUTFILE
@@ -55,15 +60,6 @@ VIAddVersionKey "LegalCopyright" "FruitieX; MIT or Apache-2.0"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
-
-Function .onInit
-  ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP "oriel needs 64-bit Windows." /SD IDOK
-    Abort
-  ${EndIf}
-  SetRegView 64
-  SetShellVarContext all
-FunctionEnd
 
 Function un.onInit
   SetRegView 64
@@ -137,6 +133,57 @@ Section "-Cleanup"
     Delete "$DESKTOP\oriel.lnk"
   ${EndIf}
 SectionEnd
+
+; Select a component exactly when the last installation has it.
+!macro KeepComponent SECTION INSTALLED
+  ${If} ${INSTALLED}
+    !insertmacro SelectSection ${SECTION}
+  ${Else}
+    !insertmacro UnselectSection ${SECTION}
+  ${EndIf}
+!macroend
+
+; After the sections, whose names it uses.
+Function .onInit
+  ${IfNot} ${RunningX64}
+    MessageBox MB_ICONSTOP "oriel needs 64-bit Windows." /SD IDOK
+    Abort
+  ${EndIf}
+  SetRegView 64
+  SetShellVarContext all
+  ReadRegStr $0 HKLM "${REG_APP}" "InstallDir"
+  ${If} $0 != ""
+    ; InstallDirRegKey looks in the 32-bit registry. /D= still wins.
+    ${If} $INSTDIR == "$PROGRAMFILES64\oriel"
+      StrCpy $INSTDIR $0
+    ${EndIf}
+    ReadRegStr $1 HKLM "SYSTEM\CurrentControlSet\Services\oriel" "ImagePath"
+    !insertmacro KeepComponent ${SecService} '$1 != ""'
+    ReadRegStr $1 HKLM "${REG_RUN}" "oriel"
+    !insertmacro KeepComponent ${SecTray} '$1 != ""'
+    !insertmacro KeepComponent ${SecDesktop} '${FileExists} "$DESKTOP\oriel.lnk"'
+  ${EndIf}
+FunctionEnd
+
+; Also after a failure: the app has quit for the update.
+!macro ReopenAfterUpdate
+  ${If} ${Silent}
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/RESTART" $1
+    ${IfNot} ${Errors}
+      Call OpenApp
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+Function .onInstSuccess
+  !insertmacro ReopenAfterUpdate
+FunctionEnd
+
+Function .onInstFailed
+  !insertmacro ReopenAfterUpdate
+FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecApp} "The oriel app, for connecting to your other computers."

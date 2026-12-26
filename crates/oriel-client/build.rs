@@ -25,16 +25,23 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ORIEL_GIT_SHA");
     println!("cargo:rerun-if-env-changed=ORIEL_BUILD_DATE");
 
+    let run = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    // The commit count numbers the published builds (release.yml), which
+    // the updater compares. A shallow clone would count wrong.
+    let build = run(&["rev-parse", "--is-shallow-repository"])
+        .filter(|s| s == "false")
+        .and_then(|_| run(&["rev-list", "--count", "HEAD"]))
+        .unwrap_or_default();
+    println!("cargo:rustc-env=ORIEL_BUILD={build}");
     let sha = std::env::var("ORIEL_GIT_SHA").ok().or_else(|| {
-        let run = |args: &[&str]| {
-            Command::new("git")
-                .args(args)
-                .current_dir(&root)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        };
         let sha = run(&["rev-parse", "--short=10", "HEAD"])?;
         let dirty =
             run(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());

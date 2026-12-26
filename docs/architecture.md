@@ -306,6 +306,13 @@ toggles sharing and allows pairing. Sharing runs the host in-process
 (`HostControl` exposes status, clients, kick and pairing). `oriel host` on
 Windows is this app started hidden with sharing on.
 
+An installed Windows app updates itself (`oriel-client/src/update.rs`,
+`oriel-net/src/release.rs`) when asked to in Settings → App: a release is
+newer if its tag has a higher commit count than the build (`ORIEL_BUILD`).
+The installer runs elevated with `/S /RESTART`; it stops the service and
+the app, replaces them and opens the app again through Explorer, so that it
+is not elevated. The portable ZIP only links to the release.
+
 Development hosts run with `--update-from <dir>`: when a new `oriel.exe`
 appears there, the running copy renames its own files aside, copies the new
 build next to itself and relaunches. `dist/windows/run-host.bat` installs

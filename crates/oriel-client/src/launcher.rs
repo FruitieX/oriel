@@ -26,6 +26,7 @@ use crate::{
     connection::{self, Connected, Reach},
     render::Renderer,
     session::UiEvent,
+    settings_ui::LiveAction,
     theme::{
         AMBER, BG, BLUE, CARD, CARD_HOVER, DEEP_BLUE, GREEN, MUTED, dialog_frame, paint_logo,
         primary_button, section_title, style,
@@ -195,6 +196,7 @@ pub fn run(
             paths.clone(),
             host.as_ref().and_then(|h| h.shared_hub_login()),
         ),
+        update: crate::update::UpdateState::new(),
         config,
         paths,
         host,
@@ -217,9 +219,11 @@ pub fn run(
         occluded: false,
     };
     let proxy = std::sync::Mutex::new(event_loop.create_proxy());
-    launcher.hub.set_wake(Arc::new(move || {
+    let wake: crate::hub::Wake = Arc::new(move || {
         let _ = proxy.lock().unwrap().send_event(UiEvent::Refresh);
-    }));
+    });
+    launcher.hub.set_wake(wake.clone());
+    launcher.update.set_wake(wake);
     launcher.reload_hosts();
     // Debugging aid for screenshots.
     match std::env::var("ORIEL_DEBUG_DIALOG").as_deref() {
@@ -384,6 +388,7 @@ struct Launcher {
     config: ClientConfig,
     /// The optional hub account.
     hub: crate::hub::HubState,
+    update: crate::update::UpdateState,
     host: Option<Box<dyn HostControl>>,
     rt: Arc<tokio::runtime::Runtime>,
     gfx: Option<(Arc<Window>, Renderer, egui_winit::State)>,
@@ -411,6 +416,7 @@ struct Launcher {
 
 enum Action {
     Hub(crate::hub::HubAction),
+    Update(crate::update::UpdateAction),
     Connect(String),
     Forget(String),
     OpenPair,
@@ -531,6 +537,10 @@ impl Launcher {
             Action::Hub(a) => {
                 let rt = self.rt.handle().clone();
                 self.hub.apply(a, &rt);
+            }
+            Action::Update(a) => {
+                let rt = self.rt.handle().clone();
+                self.update.apply(a, &rt);
             }
             Action::Connect(target) => {
                 self.reconnect = None;
@@ -826,6 +836,12 @@ impl Launcher {
         let rt = self.rt.handle().clone();
         if self.hub.poll(&rt) {
             self.reload_hosts();
+        }
+        if self.update.poll(&rt) {
+            tracing::info!("the installer is running, quitting");
+            self.quit = true;
+            event_loop.exit();
+            return;
         }
         if self.connecting.is_none()
             && let Some(r) = &self.reconnect
@@ -1249,9 +1265,11 @@ impl Launcher {
         let Some(dialog) = &mut self.settings else {
             return;
         };
-        // The defaults dialog's App tab shows the hub account.
+        // The defaults dialog's App tab shows the hub account and
+        // updates.
         if dialog.host.is_none() {
             dialog.panel.hub = Some(self.hub.view.clone());
+            dialog.panel.update = self.update.view();
         }
         let screen = ctx.content_rect();
         // One size on every tab, within the window; what does not fit
@@ -1315,8 +1333,10 @@ impl Launcher {
                     actions.push(Action::SettingsChanged);
                 }
                 for action in outcome.actions {
-                    if let crate::settings_ui::LiveAction::Hub(a) = action {
-                        actions.push(Action::Hub(a));
+                    match action {
+                        LiveAction::Hub(a) => actions.push(Action::Hub(a)),
+                        LiveAction::Update(a) => actions.push(Action::Update(a)),
+                        LiveAction::SelectDisplay(_) => {}
                     }
                 }
                 ui.add_space(12.0);

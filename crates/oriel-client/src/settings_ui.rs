@@ -45,6 +45,8 @@ pub enum LiveAction {
     SelectDisplay(u32),
     /// The hub account (start window only).
     Hub(crate::hub::HubAction),
+    /// Updating the app (start window only).
+    Update(crate::update::UpdateAction),
 }
 
 #[derive(Default)]
@@ -66,6 +68,8 @@ pub struct Panel {
     )>,
     /// The hub account section of the App tab (start window only).
     pub hub: Option<crate::hub::HubView>,
+    /// The update section of the App tab (start window on Windows only).
+    pub update: Option<crate::update::UpdateView>,
 }
 
 impl Panel {
@@ -76,6 +80,7 @@ impl Panel {
             hint: String::new(),
             devices: None,
             hub: None,
+            update: None,
         }
     }
 
@@ -148,7 +153,7 @@ impl Panel {
                     Tab::Input => self.input_tab(ui, &mut rows),
                     Tab::Sound => self.sound_tab(ui, &mut rows, live),
                     Tab::Interface => interface_tab(ui, &mut rows),
-                    Tab::App => app_tab(ui, &mut rows, self.hub.as_mut()),
+                    Tab::App => app_tab(ui, &mut rows, self.hub.as_mut(), self.update.as_ref()),
                 }
             });
         rows.outcome
@@ -939,7 +944,12 @@ fn interface_tab(ui: &mut Ui, rows: &mut Rows) {
     });
 }
 
-fn app_tab(ui: &mut Ui, rows: &mut Rows, hub: Option<&mut crate::hub::HubView>) {
+fn app_tab(
+    ui: &mut Ui,
+    rows: &mut Rows,
+    hub: Option<&mut crate::hub::HubView>,
+    update: Option<&crate::update::UpdateView>,
+) {
     // Starting at login and sharing are for desktops.
     #[cfg(not(target_os = "android"))]
     {
@@ -991,6 +1001,10 @@ fn app_tab(ui: &mut Ui, rows: &mut Rows, hub: Option<&mut crate::hub::HubView>) 
     }
     ui.label(egui::RichText::new("About").strong());
     ui.add_space(4.0);
+    if let Some(update) = update {
+        update_section(ui, rows, update);
+        ui.add_space(6.0);
+    }
     grid(ui, "about", |ui| {
         for (label, value) in crate::build_info() {
             ui.label(label);
@@ -999,6 +1013,58 @@ fn app_tab(ui: &mut Ui, rows: &mut Rows, hub: Option<&mut crate::hub::HubView>) 
             ui.end_row();
         }
     });
+}
+
+/// Looking for a newer build and installing it.
+fn update_section(ui: &mut Ui, rows: &mut Rows, update: &crate::update::UpdateView) {
+    use crate::update::{Status, UpdateAction};
+    let mut act = |a: UpdateAction| rows.outcome.actions.push(LiveAction::Update(a));
+    let busy = |ui: &mut Ui, text: &str| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(text);
+        });
+    };
+    match &update.status {
+        Status::Checking => busy(ui, "Looking for a newer build…"),
+        Status::Downloading(percent) => {
+            busy(ui, &format!("Downloading the update… {percent}%"));
+        }
+        Status::Installing => busy(ui, "Allow the installer when Windows asks…"),
+        Status::Available(release) => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Build {} is available.", release.build));
+                if !update.installed {
+                    if ui.add(theme_primary("Open download page")).clicked() {
+                        act(UpdateAction::Open(release.clone()));
+                    }
+                } else if ui.add(theme_primary("Update now")).clicked() {
+                    act(UpdateAction::Install(release.clone()));
+                }
+            });
+            if update.installed {
+                theme::note(
+                    ui,
+                    "oriel closes and opens again when done. Anyone connected to this \
+                     computer is disconnected meanwhile.",
+                );
+            }
+        }
+        Status::Idle | Status::UpToDate | Status::Failed(_) => {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Check for updates").clicked() {
+                    act(UpdateAction::Check);
+                }
+                if matches!(update.status, Status::UpToDate) {
+                    ui.label(egui::RichText::new("This is the newest build.").color(theme::MUTED));
+                }
+            });
+            if let Status::Failed(error) = &update.status {
+                let text = egui::RichText::new(format!("Update failed: {error}"));
+                ui.add(egui::Label::new(text.color(AMBER)).wrap());
+            }
+        }
+    }
 }
 
 /// Narrower than this, rows stack: label above control.

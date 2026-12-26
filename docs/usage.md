@@ -83,7 +83,10 @@ touches the app publishes one as a GitHub prerelease
 [release.yml](../.github/workflows/release.yml)), and
 `scripts/package-windows.sh` builds it locally. It is not code-signed, so
 SmartScreen asks to confirm (More info → Run anyway). Running a newer one
-updates an existing install. It installs for every user in
+updates an existing install, and so does Settings → App → Check for updates:
+it downloads the newest installer from GitHub, checks it against its
+published SHA-256 and runs it with the same folder and components (Windows
+asks for administrator rights). It installs for every user in
 Program Files and, by default, the hosting service (shares this computer
 from startup, including the sign-in, lock and UAC screens, with a firewall
 rule for UDP 48600 on private networks, and for the local subnet on
