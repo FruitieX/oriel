@@ -490,6 +490,10 @@ impl Encoder {
         false
     }
 
+    pub fn set_bitrate_limited(&mut self, kbps: u32, _limited: bool) -> bool {
+        self.set_bitrate(kbps)
+    }
+
     pub fn set_bitrate(&mut self, kbps: u32) -> bool {
         if let Some(c) = share::control() {
             c.bitrate(kbps);
