@@ -34,6 +34,7 @@ pub mod launcher;
 mod nap;
 #[cfg(target_os = "macos")]
 mod rawmouse;
+mod reconnect;
 mod render;
 pub mod session;
 pub mod settings_ui;

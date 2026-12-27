@@ -29,6 +29,7 @@ use crate::{
     config::{ClientConfig, Effective, Resolution},
     connection,
     keymap::{Bindings, Command},
+    reconnect::Reconnect,
     render::{Renderer, Viewport, letterbox},
     session::{self, Session, UiEvent},
 };
@@ -134,9 +135,9 @@ pub enum ViewerExit {
     Closed,
     /// The user disconnected from the menu.
     Back,
-    /// The connection ended; `retry` when it was lost rather than closed by
-    /// the host.
-    Lost { reason: String, retry: bool },
+    /// The host ended the session. (A lost connection is made again
+    /// without leaving the viewer.)
+    Lost { reason: String },
     /// Connect again with these options (a setting the host takes only at
     /// the start of a session changed).
     Reconnect(Box<ViewerOptions>),
@@ -146,6 +147,7 @@ pub enum ViewerExit {
 pub fn run(
     event_loop: &mut EventLoop<UiEvent>,
     rt: &tokio::runtime::Runtime,
+    paths: &oriel_net::Paths,
     connected: connection::Connected,
     options: ViewerOptions,
 ) -> Result<ViewerExit> {
@@ -166,11 +168,73 @@ pub fn run(
         }
         let _ = proxy.lock().send_event(ev);
     });
-    let e = options.config.effective(Some(&options.target));
-    let session = session::start(
+    let session = start_session(
         rt.handle(),
         connected.conn.clone(),
         connected.ctl,
+        &options,
+        sink.clone(),
+    );
+    let mut viewer = Viewer::new(
+        session,
+        connected.endpoint,
+        Context {
+            rt: rt.handle().clone(),
+            paths: paths.clone(),
+            sink,
+        },
+        options,
+    );
+    viewer.frame_pending = frame_pending;
+    viewer.adopt_host(HostInfo {
+        name: connected.host_name,
+        displays: connected.displays,
+        codecs: connected.codecs,
+        audio_devices: connected.audio_devices,
+        virtual_display: connected.virtual_display,
+        protocol: connected.host_protocol,
+    });
+    event_loop.run_app_on_demand(&mut viewer)?;
+    viewer.reconnect = None;
+    viewer.session.close();
+    rt.block_on(async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), viewer.endpoint.wait_idle()).await;
+    });
+    viewer.save();
+    Ok(viewer.exit.take().unwrap_or(ViewerExit::Closed))
+}
+
+/// What the viewer needs to connect again.
+struct Context {
+    rt: tokio::runtime::Handle,
+    paths: oriel_net::Paths,
+    sink: session::Sink,
+}
+
+/// What a host says about itself when a connection opens.
+struct HostInfo {
+    name: String,
+    displays: Vec<oriel_proto::DisplayInfo>,
+    codecs: Vec<oriel_proto::Codec>,
+    audio_devices: Vec<oriel_proto::AudioDevice>,
+    virtual_display: bool,
+    protocol: u32,
+}
+
+/// Start streaming over a fresh connection, with all of `options`.
+fn start_session(
+    rt: &tokio::runtime::Handle,
+    conn: quinn::Connection,
+    ctl: oriel_net::ControlStream,
+    options: &ViewerOptions,
+    sink: session::Sink,
+) -> Session {
+    let e = options.config.effective(Some(&options.target));
+    let session = session::start(
+        rt,
+        conn,
+        ctl,
         session::SessionOptions {
             settings: options.settings.clone(),
             hardware_decode: options.hardware_decode,
@@ -179,7 +243,7 @@ pub fn run(
             microphone: e.microphone,
             microphone_device: e.microphone_device.clone(),
         },
-        sink.clone(),
+        sink,
     );
     session.frames.0.lock().set_smoothing(e.playout());
     if e.low_latency {
@@ -204,30 +268,7 @@ pub fn run(
     session.send(ClientMsg::SetRateSensitivity {
         sensitivity: crate::config::rate_sensitivity(&e.rate_sensitivity),
     });
-    let mut viewer = Viewer::new(session.clone(), connected.host_name, options);
-    #[cfg(target_os = "macos")]
-    {
-        let s = session.clone();
-        viewer.raw_mouse = Some(crate::rawmouse::RawMouse::new(move |dx, dy| {
-            s.input(InputEvent::MouseMotion { dx, dy })
-        }));
-    }
-    viewer.frame_pending = frame_pending;
-    viewer.sink = Some(sink.clone());
-    viewer.displays = connected.displays;
-    viewer.host_codecs = connected.codecs;
-    viewer.audio_devices = connected.audio_devices;
-    viewer.virtual_ok = connected.virtual_display;
-    viewer.other_protocol = (connected.host_protocol != oriel_proto::PROTOCOL_VERSION)
-        .then_some(connected.host_protocol);
-    event_loop.run_app_on_demand(&mut viewer)?;
-    session.close();
-    rt.block_on(async {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let _ = tokio::time::timeout(Duration::from_secs(1), connected.endpoint.wait_idle()).await;
-    });
-    viewer.save();
-    Ok(viewer.exit.take().unwrap_or(ViewerExit::Closed))
+    session
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +302,14 @@ struct Viewer {
     /// (110 GB after a while, then seconds of copying on return).
     next_picture: Option<crate::decode::Picture>,
     session: Session,
+    /// Owns the session's connection.
+    endpoint: quinn::Endpoint,
+    context: Context,
+    /// The connection was lost and is being made again.
+    reconnect: Option<Reconnect>,
+    /// Still connected, but nothing comes through since (see `check_link`).
+    stalled: Option<Instant>,
+    sleep: crate::reconnect::SleepWatch,
     host_name: String,
     options: ViewerOptions,
     gfx: Option<Gfx>,
@@ -350,21 +399,32 @@ struct Viewer {
     menu_window: Option<PhysicalSize<u32>>,
     /// Bumped whenever the menu is placed (see `overlay`).
     menu_generation: u32,
-    sink: Option<session::Sink>,
     #[cfg(windows)]
     key_hook: Option<crate::winkeys::KeyboardHook>,
 }
 
 impl Viewer {
-    fn new(session: Session, host_name: String, options: ViewerOptions) -> Self {
+    fn new(
+        session: Session,
+        endpoint: quinn::Endpoint,
+        context: Context,
+        options: ViewerOptions,
+    ) -> Self {
         let egui_ctx = egui::Context::default();
         crate::theme::style(&egui_ctx);
         Self {
             frame_pending: Default::default(),
             occluded: false,
             next_picture: None,
+            #[cfg(target_os = "macos")]
+            raw_mouse: Some(raw_mouse(&session)),
             session,
-            host_name,
+            endpoint,
+            context,
+            reconnect: None,
+            stalled: None,
+            sleep: Default::default(),
+            host_name: String::new(),
             gfx: None,
             egui_ctx,
             surface: None,
@@ -406,8 +466,6 @@ impl Viewer {
             pointer_over_ui: false,
             wheel_px: (0.0, 0.0),
             motion: (0.0, 0.0),
-            #[cfg(target_os = "macos")]
-            raw_mouse: None,
             notices: Vec::new(),
             host_health: None,
             diagnostics: Default::default(),
@@ -440,11 +498,167 @@ impl Viewer {
             menu_placed: false,
             menu_window: None,
             menu_generation: 0,
-            sink: None,
             #[cfg(windows)]
             key_hook: None,
             options,
         }
+    }
+
+    fn adopt_host(&mut self, host: HostInfo) {
+        self.host_name = host.name;
+        self.displays = host.displays;
+        self.host_codecs = host.codecs;
+        self.audio_devices = host.audio_devices;
+        self.virtual_ok = host.virtual_display;
+        self.other_protocol =
+            (host.protocol != oriel_proto::PROTOCOL_VERSION).then_some(host.protocol);
+    }
+
+    /// What to ask for in a new session that continues this one.
+    fn next_options(&self) -> ViewerOptions {
+        let mut options = ViewerOptions::from_config(
+            &self.options.target,
+            self.config.clone(),
+            self.options.paths.clone(),
+        );
+        options.settings.display = self.display;
+        options.hardware_decode = self.options.hardware_decode;
+        // The command line can name codecs the settings cannot.
+        let chosen = self.options.config.effective(Some(&self.options.target));
+        if chosen.codec == self.in_force.codec {
+            options.settings.codecs = self.options.settings.codecs.clone();
+            options.settings.auto_codec = self.options.settings.auto_codec;
+        }
+        options.screenshot = self.options.screenshot.clone();
+        options.fit_screen(
+            self.window()
+                .and_then(|w| w.current_monitor())
+                .map(|m| (m.size().width, m.size().height)),
+        );
+        options
+    }
+
+    /// The picture is dimmed, and input stays here.
+    fn offline(&self) -> bool {
+        self.reconnect.is_some() || self.stalled.is_some()
+    }
+
+    /// Notice a dead link before the connection times out: right after this
+    /// computer slept, or when neither answers nor pictures arrive. It may
+    /// still come back by itself.
+    fn check_link(&mut self) {
+        self.sleep.check();
+        if self.reconnect.is_some() {
+            return;
+        }
+        let pong = *self.session.last_pong.lock();
+        let quiet = |at: Instant| at.elapsed() >= crate::diagnostics::STALLED;
+        let stalled = self.sleep.woke_since(pong)
+            || (quiet(pong) && self.last_shown.is_none_or(|(at, _)| quiet(at)));
+        if stalled == self.stalled.is_some() {
+            return;
+        }
+        if stalled {
+            tracing::info!("no answer from the host");
+            self.release_all();
+            self.stalled = Some(Instant::now());
+        } else {
+            self.stalled = None;
+            self.diagnostics.clear(crate::diagnostics::Issue::Stalled);
+        }
+        self.update_cursor();
+        self.request_redraw();
+    }
+
+    /// The connection was lost: keep the last picture and connect again.
+    fn start_reconnecting(&mut self) {
+        // Nothing to hear or say meanwhile; the devices open again with
+        // the next session.
+        let _ = self.session.set_speaker(None);
+        let _ = self.session.set_microphone(false, None);
+        let since = self.stalled.take().unwrap_or_else(Instant::now);
+        self.reconnect = Some(Reconnect::new(since));
+        self.update_cursor();
+        self.request_redraw();
+    }
+
+    /// Work on a lost connection; carry on with a new one once it is there.
+    fn poll_reconnect(&mut self) {
+        let Some(r) = &mut self.reconnect else { return };
+        if r.overdue() {
+            self.finish_reconnecting();
+            return;
+        }
+        let c = &self.context;
+        if let Some(connected) = r.poll(&c.rt, &c.paths, &self.options.target, &c.sink) {
+            self.resume(connected);
+        }
+    }
+
+    /// Continue in this window with a new connection to the same host.
+    fn resume(&mut self, connected: connection::Connected) {
+        tracing::info!(host = %connected.host_name, "reconnected");
+        // The host's displays may have changed meanwhile.
+        if !connected
+            .displays
+            .iter()
+            .any(|d| Some(d.id) == self.display)
+        {
+            self.display = None;
+        }
+        self.options = self.next_options();
+        self.session = start_session(
+            &self.context.rt,
+            connected.conn,
+            connected.ctl,
+            &self.options,
+            self.context.sink.clone(),
+        );
+        self.endpoint = connected.endpoint;
+        self.adopt_host(HostInfo {
+            name: connected.host_name,
+            displays: connected.displays,
+            codecs: connected.codecs,
+            audio_devices: connected.audio_devices,
+            virtual_display: connected.virtual_display,
+            protocol: connected.host_protocol,
+        });
+        self.session
+            .focused
+            .store(self.focused, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(zero_copy)]
+        if let Some(gfx) = &self.gfx {
+            *self.session.interop.lock() = gfx.renderer.interop.clone();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.raw_mouse = Some(raw_mouse(&self.session));
+        }
+        // Cursor ids belong to a session.
+        self.shapes.clear();
+        self.os_cursors.clear();
+        self.egui_cursors.clear();
+        self.host_cursor = None;
+        self.applied = None;
+        self.last_move = None;
+        self.sent_resolution = self.options.settings.resolution;
+        self.host_health = None;
+        self.underruns = 0;
+        self.last_shown = None;
+        self.diagnostics.clear(crate::diagnostics::Issue::Stalled);
+        self.diagnosed = Instant::now();
+        match &mut self.reconnect {
+            Some(r) if !self.in_force.input_only => r.restored(),
+            _ => self.finish_reconnecting(),
+        }
+        self.request_redraw();
+    }
+
+    /// The window is live again.
+    fn finish_reconnecting(&mut self) {
+        self.reconnect = None;
+        self.update_cursor();
+        self.request_redraw();
     }
 
     fn window(&self) -> Option<&Arc<Window>> {
@@ -461,7 +675,7 @@ impl Viewer {
     /// the pointer goes to the host when not over the menu, and keys (see
     /// `keys_to_host`).
     fn forwarding(&self) -> bool {
-        self.closed.is_none() && self.focused
+        self.closed.is_none() && !self.offline() && self.focused
     }
 
     /// Keys go to the host except while the menu records a shortcut (it
@@ -712,7 +926,7 @@ impl Viewer {
         let host_visible = self.host_cursor.is_none_or(|c| c.visible);
         let wanted = if relative {
             AppliedCursor::Hidden
-        } else if self.pointer_over_ui || self.closed.is_some() {
+        } else if self.pointer_over_ui || self.closed.is_some() || self.offline() {
             AppliedCursor::Default
         } else if !host_visible {
             AppliedCursor::Hidden
@@ -1140,7 +1354,8 @@ impl Viewer {
 
     /// The overlay shows something that changes without new frames.
     fn overlay_ticks(&self) -> bool {
-        self.in_force.show_stats
+        self.offline()
+            || self.in_force.show_stats
             || self.menu_open
             || !self.notices.is_empty()
             || (self.in_force.warnings != "off" && !self.diagnostics.warnings().is_empty())
@@ -1283,18 +1498,7 @@ impl Viewer {
         }
         if old.input_only != new.input_only && self.exit.is_none() {
             // The host sets up capture (or not) when a session starts.
-            let mut options = ViewerOptions::from_config(
-                &self.options.target,
-                self.config.clone(),
-                self.options.paths.clone(),
-            );
-            options.settings.display = self.display;
-            options.hardware_decode = self.options.hardware_decode;
-            options.fit_screen(
-                self.window()
-                    .and_then(|w| w.current_monitor())
-                    .map(|m| (m.size().width, m.size().height)),
-            );
+            let options = self.next_options();
             self.session.close();
             self.exit = Some(ViewerExit::Reconnect(Box::new(options)));
             return;
@@ -1318,6 +1522,7 @@ impl Viewer {
             });
         }
         if old.decoding != new.decoding {
+            self.options.hardware_decode = new.decoding != "software";
             s.hardware_decode.store(
                 new.decoding != "software",
                 std::sync::atomic::Ordering::Relaxed,
@@ -1441,6 +1646,9 @@ impl Viewer {
             }
             self.last_shown = Some((now, ready.header.capture_us));
             self.first_frame.get_or_insert(now);
+            if self.reconnect.as_ref().is_some_and(|r| r.is_restored()) {
+                self.finish_reconnecting();
+            }
             self.frames_presented += 1;
             let _ = ready.decoded;
         }
@@ -1516,6 +1724,7 @@ impl Viewer {
     fn poll_clipboard(&mut self) {
         if !self.focused
             || self.closed.is_some()
+            || self.offline()
             || self.clipboard_polled.elapsed() < Duration::from_millis(500)
         {
             return;
@@ -1679,6 +1888,7 @@ struct OverlayState {
     /// One line each, sized to fit.
     short_warnings: bool,
     closed: Option<String>,
+    reconnecting: Option<Reconnecting>,
     remote_cursor: Option<(egui::TextureId, egui::Vec2, egui::Pos2)>,
     menu_button: String,
     menu_button_pos: Option<[f32; 2]>,
@@ -1696,6 +1906,13 @@ struct OverlayState {
     menu_generation: u32,
     /// Where the menu is meant to be (where it was dragged).
     menu_center: Option<egui::Pos2>,
+}
+
+struct Reconnecting {
+    offline_for: Duration,
+    /// The connection is gone, rather than only silent.
+    lost: bool,
+    error: Option<String>,
 }
 
 impl From<&Viewer> for OverlayState {
@@ -1796,6 +2013,19 @@ impl From<&Viewer> for OverlayState {
             },
             short_warnings: v.in_force.warnings == "short",
             closed: v.closed.clone(),
+            reconnecting: match (&v.reconnect, v.stalled) {
+                (Some(r), _) => Some(Reconnecting {
+                    offline_for: r.since.elapsed(),
+                    lost: true,
+                    error: r.error().map(str::to_string),
+                }),
+                (None, Some(since)) => Some(Reconnecting {
+                    offline_for: since.elapsed(),
+                    lost: false,
+                    error: None,
+                }),
+                (None, None) => None,
+            },
             remote_cursor,
             menu_button: v.in_force.menu_button.clone(),
             menu_button_pos: v.config.menu_button_pos,
@@ -1819,6 +2049,52 @@ impl From<&Viewer> for OverlayState {
             }),
         }
     }
+}
+
+/// Over the last picture, dimmed, while the connection is made again.
+fn reconnecting_card(
+    ctx: &egui::Context,
+    s: &OverlayState,
+    r: &Reconnecting,
+    actions: &mut Vec<Action>,
+) {
+    use crate::theme;
+    let fade = (r.offline_for.as_secs_f32() / 0.3).min(1.0);
+    let [red, green, blue, _] = theme::BG.to_array();
+    ctx.layer_painter(egui::LayerId::background()).rect_filled(
+        ctx.viewport_rect(),
+        0.0,
+        egui::Color32::from_rgba_unmultiplied(red, green, blue, (fade * 160.0) as u8),
+    );
+    egui::Window::new("Reconnecting")
+        .title_bar(false)
+        .frame(theme::dialog_frame())
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 80.0).clamp(200.0, 320.0));
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Spinner::new().size(32.0).color(theme::AMBER));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Reconnecting…").heading().strong());
+                theme::note(
+                    ui,
+                    &if r.lost {
+                        format!("The connection to {} was lost.", s.host_name)
+                    } else {
+                        format!("{} does not answer.", s.host_name)
+                    },
+                );
+                if let Some(error) = &r.error {
+                    theme::note(ui, error);
+                }
+                ui.add_space(8.0);
+                if ui.button("Cancel").clicked() {
+                    actions.push(Action::Disconnect);
+                }
+            });
+        });
 }
 
 /// What an input-only session shows instead of the picture.
@@ -1866,6 +2142,13 @@ struct MenuSettings<'a> {
 fn overlay(ctx: &egui::Context, s: &OverlayState, settings: &mut MenuSettings) -> Vec<Action> {
     use crate::theme::{self, MUTED};
     let mut actions = Vec::new();
+
+    if s.closed.is_none()
+        && let Some(r) = &s.reconnecting
+    {
+        reconnecting_card(ctx, s, r, &mut actions);
+        return actions;
+    }
 
     if let Some((tex, size, pos)) = s.remote_cursor {
         ctx.layer_painter(egui::LayerId::new(
@@ -2382,8 +2665,8 @@ impl ApplicationHandler<UiEvent> for Viewer {
             let window = &self.gfx.as_ref().unwrap().window;
             if let Ok(handle) = window.window_handle()
                 && let RawWindowHandle::Win32(h) = handle.as_raw()
-                && let Some(sink) = self.sink.clone()
             {
+                let sink = self.context.sink.clone();
                 self.key_hook = crate::winkeys::KeyboardHook::install(
                     windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _),
                     move || sink(UiEvent::HookKeys),
@@ -2414,8 +2697,12 @@ impl ApplicationHandler<UiEvent> for Viewer {
         // egui-winit asks for a repaint on nearly every event (including
         // redraws themselves). Video frames drive redraws; the overlay only
         // needs extra ones while the menu is open or the pointer is on it.
-        let overlay_active =
-            self.menu_open || self.quick_menu_open || self.pointer_over_ui || self.closed.is_some();
+        let overlay_active = self.menu_open
+            || self.quick_menu_open
+            || self.pointer_over_ui
+            || self.closed.is_some()
+            || self.reconnect.is_some()
+            || self.stalled.is_some();
         let pointer_only = matches!(event, WindowEvent::CursorMoved { .. });
         if response.repaint
             && !matches!(event, WindowEvent::RedrawRequested)
@@ -2528,12 +2815,19 @@ impl ApplicationHandler<UiEvent> for Viewer {
                 }
             }
             UiEvent::Closed { reason, retry } => {
+                // The lost session's decoder may have a last word.
+                if self.reconnect.as_ref().is_some_and(|r| !r.is_restored()) {
+                    return;
+                }
                 tracing::info!("session closed: {reason}");
                 self.release_all();
+                if retry && self.exit.is_none() {
+                    self.start_reconnecting();
+                    return;
+                }
                 if self.exit.is_none() {
-                    // Hand back to the launcher, which reconnects or shows
-                    // the reason.
-                    self.exit = Some(ViewerExit::Lost { reason, retry });
+                    // Hand back to the launcher, which shows the reason.
+                    self.exit = Some(ViewerExit::Lost { reason });
                 }
                 event_loop.exit();
             }
@@ -2545,6 +2839,8 @@ impl ApplicationHandler<UiEvent> for Viewer {
             event_loop.exit();
             return;
         }
+        self.check_link();
+        self.poll_reconnect();
         self.rescale_cursors(event_loop);
         // Cursor images for drawing the remote cursor ourselves.
         for (id, shape) in &self.shapes {
@@ -2590,7 +2886,9 @@ impl ApplicationHandler<UiEvent> for Viewer {
                 self.shortcuts_inhibited = active;
             }
         }
-        self.diagnose();
+        if self.reconnect.is_none() {
+            self.diagnose();
+        }
         // Wake for the clipboard while focused; redraw only for overlays.
         // Diagnostics need a look once a second either way.
         let periodic = self.overlay_ticks() || (self.focused && self.closed.is_none());
@@ -2601,6 +2899,19 @@ impl ApplicationHandler<UiEvent> for Viewer {
         } else {
             None
         };
+        if self.offline() {
+            // The spinner turns while someone can see it.
+            let spin = (self.gfx.is_some() && !self.occluded)
+                .then(|| Instant::now() + Duration::from_millis(33));
+            wake = [
+                spin,
+                self.reconnect.as_ref().and_then(|r| r.deadline()),
+                wake,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+        }
         // The next buffered frame.
         if let Some(due) = self.session.frames.next_due() {
             wake = Some(wake.map_or(due, |w| w.min(due)));
@@ -2677,6 +2988,13 @@ impl ApplicationHandler<UiEvent> for Viewer {
             self.request_redraw();
         }
     }
+}
+
+/// Unaccelerated mouse movement, sent to `session`.
+#[cfg(target_os = "macos")]
+fn raw_mouse(session: &Session) -> crate::rawmouse::RawMouse {
+    let s = session.clone();
+    crate::rawmouse::RawMouse::new(move |dx, dy| s.input(InputEvent::MouseMotion { dx, dy }))
 }
 
 /// The key that types `c` on a US layout (letters, digits, space).

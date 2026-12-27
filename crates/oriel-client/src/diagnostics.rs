@@ -112,6 +112,9 @@ fn found(issue: Issue, short: String, detail: String) -> Found {
     }
 }
 
+/// A host this long without answering a ping (sent every second) is stalled.
+pub const STALLED: Duration = Duration::from_millis(2500);
+
 /// The problems `inputs` show right now.
 pub fn detect(i: &Inputs) -> Vec<Found> {
     let mut out = Vec::new();
@@ -126,7 +129,7 @@ pub fn detect(i: &Inputs) -> Vec<Found> {
             ),
         ));
     }
-    if i.since_pong >= Duration::from_millis(2500) {
+    if i.since_pong >= STALLED {
         let secs = i.since_pong.as_secs();
         out.push(found(
             Issue::Stalled,
@@ -360,6 +363,13 @@ impl Diagnostics {
                     *state = State::default();
                 }
             }
+        }
+    }
+
+    /// The problem is known to be over.
+    pub fn clear(&mut self, issue: Issue) {
+        if let Some(n) = Issue::ALL.iter().position(|i| *i == issue) {
+            self.states[n] = State::default();
         }
     }
 

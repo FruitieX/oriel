@@ -226,6 +226,17 @@ Audio stops after 100 ms of digital silence without advancing the sequence
 number, so the client sees no loss and simply re-primes its buffer. The window cursor is set to the host's cursor image; in relative mode
 the pointer is locked and raw motion is sent.
 
+## Reconnecting
+
+A connection that is lost (not closed by the host) is made again inside the
+viewer (`reconnect.rs`): the window keeps the last picture, dimmed under a
+"Reconnecting…" card, and a new `Session` replaces the old one with the
+current settings and selected display. The card goes when the new session's
+first picture arrives. Input stays local meanwhile. The same card shows
+before the connection times out (10 s) when the host stops answering, and
+right after this computer slept: `Instant` stands still during sleep on
+Linux and macOS, so a wall clock that ran ahead of it gives sleep away.
+
 ## Input only
 
 `StreamSettings::input_only` (the per-host "Input only" setting, `oriel

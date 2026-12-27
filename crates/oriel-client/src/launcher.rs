@@ -1,7 +1,7 @@
 //! The start window: a tile per paired host (click to connect, right-click
 //! for per-host options), sharing this computer, and dialogs for pairing and
 //! settings. Connections run in their own viewer window; when one ends the
-//! launcher comes back (and reconnects if the connection was lost).
+//! launcher comes back (a lost connection is made again in the viewer).
 
 use std::{
     sync::Arc,
@@ -212,7 +212,6 @@ pub fn run(
         pair_dialog: None,
         settings: None,
         status: String::new(),
-        reconnect: None,
         result: None,
         opened: Instant::now(),
         screenshot_taken: false,
@@ -288,7 +287,13 @@ pub fn run(
         };
         let mut viewer_options = viewer_options;
         viewer_options.fit_screen(screen);
-        let exit = app::run(&mut event_loop, &launcher.rt, connected, viewer_options)?;
+        let exit = app::run(
+            &mut event_loop,
+            &launcher.rt,
+            &launcher.paths,
+            connected,
+            viewer_options,
+        )?;
         tracing::info!(?exit, "viewer ended");
         // The session saves the settings changed in its menu.
         launcher.config =
@@ -309,15 +314,9 @@ pub fn run(
                 launcher.status.clear();
                 launcher.connect(target);
             }
-            ViewerExit::Lost { reason, retry } => {
+            ViewerExit::Lost { reason } => {
                 launcher.status = format!("Disconnected from {target}: {reason}");
-                if retry {
-                    launcher.reconnect = Some(Reconnect {
-                        target,
-                        attempt: 1,
-                        at: Instant::now() + Duration::from_secs(1),
-                    });
-                } else if quit {
+                if quit {
                     break;
                 }
             }
@@ -334,12 +333,6 @@ pub fn run(
 enum LauncherResult {
     /// With the size of the screen the viewer is likely to open on.
     Connected(Connected, String, Option<(u32, u32)>),
-}
-
-struct Reconnect {
-    target: String,
-    attempt: u32,
-    at: Instant,
 }
 
 const DIM_SCREEN: egui::Color32 = egui::Color32::from_rgb(0x3a, 0x3f, 0x50);
@@ -405,7 +398,6 @@ struct Launcher {
     /// The open settings dialog.
     settings: Option<SettingsDialog>,
     status: String,
-    reconnect: Option<Reconnect>,
     result: Option<LauncherResult>,
     opened: Instant,
     screenshot_taken: bool,
@@ -432,7 +424,6 @@ enum Action {
     AllowPairing,
     StopPairing,
     Kick(usize),
-    CancelReconnect,
 }
 
 /// The settings dialog: the defaults, or one host's settings.
@@ -543,7 +534,6 @@ impl Launcher {
                 self.update.apply(a, &rt);
             }
             Action::Connect(target) => {
-                self.reconnect = None;
                 self.connect(target);
             }
             Action::Forget(name) => {
@@ -649,10 +639,6 @@ impl Launcher {
                 if let Some(host) = &self.host {
                     host.kick(id);
                 }
-            }
-            Action::CancelReconnect => {
-                self.reconnect = None;
-                self.status.clear();
             }
         }
     }
@@ -794,7 +780,6 @@ impl Launcher {
                 match result {
                     Ok(connected) => {
                         self.status.clear();
-                        self.reconnect = None;
                         // The viewer opens where the start window is, as
                         // a rule.
                         let monitor = self.gfx.as_ref().and_then(|(w, ..)| w.current_monitor());
@@ -806,11 +791,6 @@ impl Launcher {
                     Err(e) => {
                         self.status = format!("Cannot connect to {target}: {e:#}");
                         self.next_probe = Instant::now();
-                        if let Some(r) = &mut self.reconnect {
-                            r.attempt += 1;
-                            r.at = Instant::now()
-                                + Duration::from_secs((r.attempt as u64 * 2).min(15));
-                        }
                     }
                 }
             }
@@ -841,16 +821,6 @@ impl Launcher {
             tracing::info!("the installer is running, quitting");
             self.quit = true;
             event_loop.exit();
-            return;
-        }
-        if self.connecting.is_none()
-            && let Some(r) = &self.reconnect
-            && Instant::now() >= r.at
-        {
-            let target = r.target.clone();
-            let attempt = r.attempt;
-            self.connect(target.clone());
-            self.status = format!("Reconnecting to {target} (attempt {attempt})…");
         }
     }
 
@@ -874,7 +844,7 @@ impl Launcher {
             .show(root, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     self.header(ui, &mut actions);
-                    self.status_banner(ui, &mut actions);
+                    self.status_banner(ui);
                     ui.add_space(16.0);
                     section_title(ui, "Computers");
                     self.host_tiles(ui, &mut actions);
@@ -914,7 +884,7 @@ impl Launcher {
         });
     }
 
-    fn status_banner(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    fn status_banner(&self, ui: &mut egui::Ui) {
         if self.status.is_empty() {
             return;
         }
@@ -929,9 +899,6 @@ impl Launcher {
                         ui.spinner();
                     }
                     ui.add(egui::Label::new(&self.status).wrap());
-                    if self.reconnect.is_some() && ui.button("Cancel").clicked() {
-                        actions.push(Action::CancelReconnect);
-                    }
                 });
             });
     }
@@ -1538,7 +1505,6 @@ impl ApplicationHandler<UiEvent> for Launcher {
             || self.connecting.is_some()
             || self.pairing.is_some()
             || self.probe.is_some()
-            || self.reconnect.is_some()
             || self.hub.view.login.is_some()
             || std::env::var_os("ORIEL_DEBUG_SCREENSHOT").is_some();
         event_loop.set_control_flow(if waiting {
