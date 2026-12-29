@@ -28,6 +28,7 @@ impl State {
     pub fn apply(&mut self, event: oriel_proto::InputEvent) {
         use oriel_proto::InputEvent::*;
         self.input_events += 1;
+        tracing::debug!(?event, "input");
         let clamp = |v: i32, max: u32| v.clamp(0, max as i32 - 1);
         match event {
             MouseMove { x, y, .. } => self.mouse = (clamp(x, WIDTH), clamp(y, HEIGHT)),

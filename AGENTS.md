@@ -135,6 +135,11 @@ Read [docs/architecture.md](docs/architecture.md) first.
   The emulator's UDP forwarding (`adb emu redir add udp:…`) carries plain
   datagrams but not oriel's QUIC: test a shared phone from the emulator's
   own client (pair with 127.0.0.1), or on a real phone.
+  On a busy machine its software rendering stalls the app for up to a
+  second, which breaks gestures timed by the clock (long press, tap then
+  drag): shrink the screen first (`adb shell wm size 432x960; adb shell wm
+  density 168`, then restart the app). A `--test-pattern` host logs the
+  input it receives with `ORIEL_LOG=oriel_host::capture::test_pattern=debug`.
   Shut the emulator down afterwards (`adb emu kill`).
 - Logs: `adb logcat -s oriel` (tracing, debug level in debug builds).
 

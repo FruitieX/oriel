@@ -352,6 +352,9 @@ struct Viewer {
     /// Modifiers latched on the touch key row.
     sticky: [bool; 4],
     gestures: crate::touch::Gestures,
+    /// Touchpad scheme: where we moved the pointer (surface pixels) and
+    /// when. Drawn at once, without waiting for the host.
+    touch_pointer: Option<((f32, f32), Instant)>,
     touch_ui: std::collections::HashSet<u64>,
     pointer_over_ui: bool,
     wheel_px: (f64, f64),
@@ -461,7 +464,11 @@ impl Viewer {
                     .map_or(1.0, |z| z.clamp(1.0, crate::touch::MAX_ZOOM)),
                 offset: (0.0, 0.0),
             },
-            gestures: crate::touch::Gestures::new(24.0),
+            gestures: crate::touch::Gestures::new(
+                24.0,
+                crate::touch::Scheme::parse(&options.config.effective(Some(&options.target)).touch),
+            ),
+            touch_pointer: None,
             touch_ui: Default::default(),
             pointer_over_ui: false,
             wheel_px: (0.0, 0.0),
@@ -639,6 +646,7 @@ impl Viewer {
         self.os_cursors.clear();
         self.egui_cursors.clear();
         self.host_cursor = None;
+        self.touch_pointer = None;
         self.applied = None;
         self.last_move = None;
         self.sent_resolution = self.options.settings.resolution;
@@ -795,11 +803,97 @@ impl Viewer {
         }
         let actions = match t.phase {
             TouchPhase::Started => self.gestures.down(t.id, pos, now),
-            TouchPhase::Moved => self.gestures.moved(t.id, pos),
+            TouchPhase::Moved => self.gestures.moved(t.id, pos, now),
             TouchPhase::Ended => self.gestures.up(t.id, now),
             TouchPhase::Cancelled => self.gestures.cancel(),
         };
         self.apply_touch(actions);
+    }
+
+    /// Touchpad scheme: where the pointer is, in surface pixels. Ours while
+    /// it is being moved, else the host's (whose own mouse or programs may
+    /// have moved it since).
+    fn touchpad_pointer(&self) -> Option<(f32, f32)> {
+        if self.gestures.scheme() != crate::touch::Scheme::Touchpad {
+            return None;
+        }
+        let surface = self.surface.as_ref()?;
+        if let Some((pos, at)) = self.touch_pointer
+            && (self.gestures.active()
+                || at.elapsed() < POINTER_SETTLES
+                || !self.host_cursor.is_some_and(|c| c.visible))
+        {
+            return Some(pos);
+        }
+        Some(match self.host_cursor {
+            Some(c) if c.visible => (c.x as f32, c.y as f32),
+            _ => (surface.width as f32 / 2.0, surface.height as f32 / 2.0),
+        })
+    }
+
+    /// Touchpad scheme: move the pointer by finger motion (window pixels).
+    fn move_pointer(&mut self, moved: (f32, f32), speed: f32) {
+        if !self.forwarding() {
+            return;
+        }
+        let ppp = self.egui_ctx.pixels_per_point().max(0.1);
+        let game = self.host_cursor.is_some_and(|c| c.captured);
+        // Games want motion as it is.
+        let gain = if game {
+            1.0
+        } else {
+            crate::touch::gain(speed / ppp)
+        } * self.in_force.touchpad_speed;
+        if self.relative() {
+            // A mouse's units are about points.
+            self.motion.0 += f64::from(moved.0 * gain / ppp * 2.0);
+            self.motion.1 += f64::from(moved.1 * gain / ppp * 2.0);
+            self.send_motion();
+            return;
+        }
+        let (Some((x, y)), Some(vp), Some(window), Some(surface)) = (
+            self.touchpad_pointer(),
+            self.viewport(),
+            self.video_area(),
+            self.surface.as_ref(),
+        ) else {
+            return;
+        };
+        // As far on this screen as the finger moved, so zooming in makes
+        // it more precise.
+        let (w, h) = (surface.width as f32, surface.height as f32);
+        let pos = (
+            (x + moved.0 * gain * w / vp.w).clamp(0.0, w - 1.0),
+            (y + moved.1 * gain * h / vp.h).clamp(0.0, h - 1.0),
+        );
+        let id = surface.id;
+        let fit = letterbox(window, (surface.width, surface.height));
+        self.view.reveal(
+            fit,
+            (window.0 as f32, window.1 as f32),
+            (pos.0 / w, pos.1 / h),
+        );
+        self.touch_pointer = Some((pos, Instant::now()));
+        let (x, y) = (pos.0 as i32, pos.1 as i32);
+        if self.last_move != Some((x, y)) {
+            self.last_move = Some((x, y));
+            self.session
+                .input(InputEvent::MouseMove { surface: id, x, y });
+        }
+        self.request_redraw();
+    }
+
+    /// Send the whole units of `motion`, keeping the rest.
+    fn send_motion(&mut self) {
+        let (dx, dy) = (self.motion.0.trunc(), self.motion.1.trunc());
+        self.motion.0 -= dx;
+        self.motion.1 -= dy;
+        if dx != 0.0 || dy != 0.0 {
+            self.session.input(InputEvent::MouseMotion {
+                dx: dx as i32,
+                dy: dy as i32,
+            });
+        }
     }
 
     fn apply_touch(&mut self, actions: Vec<crate::touch::Action>) {
@@ -820,6 +914,7 @@ impl Viewer {
                         });
                     }
                 }
+                A::MoveBy { moved, speed } => self.move_pointer(moved, speed),
                 A::Button(button, down) => {
                     if !self.forwarding() {
                         continue;
@@ -842,6 +937,17 @@ impl Viewer {
                         continue;
                     };
                     let fit = letterbox(window, (surface.width, surface.height));
+                    // The touchpad zooms where the pointer is.
+                    let (mid, moved) = match (self.touchpad_pointer(), self.viewport()) {
+                        (Some((x, y)), Some(vp)) => (
+                            (
+                                vp.x + x / surface.width as f32 * vp.w,
+                                vp.y + y / surface.height as f32 * vp.h,
+                            ),
+                            (0.0, 0.0),
+                        ),
+                        _ => (mid, moved),
+                    };
                     let was_zoomed = self.view.zoomed();
                     let rest =
                         self.view
@@ -1009,6 +1115,7 @@ impl Viewer {
             HostMsg::SurfaceStarted(info) => {
                 tracing::info!(?info, "surface started");
                 self.surface = Some(info);
+                self.touch_pointer = None;
                 self.fit_window();
             }
             HostMsg::SurfaceEnded { .. } => self.surface = None,
@@ -1615,6 +1722,12 @@ impl Viewer {
             #[cfg(target_os = "android")]
             crate::android::set_immersive(new.fullscreen);
         }
+        if old.touch != new.touch {
+            let scheme = crate::touch::Scheme::parse(&new.touch);
+            let actions = self.gestures.set_scheme(scheme);
+            self.apply_touch(actions);
+            self.touch_pointer = None;
+        }
         if old.mouse != new.mouse {
             self.update_cursor();
         }
@@ -1767,6 +1880,10 @@ impl Viewer {
                 self.view = Default::default();
                 self.request_redraw();
             }
+            Action::SetTouch(key) => {
+                self.edit(|h| h.touch = Some(key.into()));
+                self.save();
+            }
             Action::DismissWarning(issue) => self.diagnostics.dismiss(issue),
             Action::Run(command) => self.run_command(command),
             Action::CloseMenu => self.set_menu(false),
@@ -1859,7 +1976,13 @@ enum Action {
     /// Latch a modifier (index into `STICKY`) for the next key.
     ToggleSticky(usize),
     ResetZoom,
+    /// What touches do (a key of `TOUCH_SCHEMES`).
+    SetTouch(&'static str),
 }
+
+/// How long after we moved the pointer the host's idea of where it is may
+/// still be behind.
+const POINTER_SETTLES: Duration = Duration::from_millis(500);
 
 /// Modifiers the touch key row latches: label and HID usage.
 const STICKY: [(&str, u16); 4] = [
@@ -1890,6 +2013,10 @@ struct OverlayState {
     closed: Option<String>,
     reconnecting: Option<Reconnecting>,
     remote_cursor: Option<(egui::TextureId, egui::Vec2, egui::Pos2)>,
+    /// A mark for the touchpad's pointer where the host shows none (phones).
+    pointer_mark: Option<egui::Pos2>,
+    /// What touches do (a key of `TOUCH_SCHEMES`).
+    touch_scheme: String,
     menu_button: String,
     menu_button_pos: Option<[f32; 2]>,
     menu_button_scale: f32,
@@ -1970,9 +2097,10 @@ impl From<&Viewer> for OverlayState {
                 } else {
                     sx
                 };
+                let (x, y) = v.touchpad_pointer().unwrap_or((c.x as f32, c.y as f32));
                 let pos = egui::pos2(
-                    (vp.x + c.x as f32 * sx - shape.hotspot_x as f32 * cs) / ppp,
-                    (vp.y + c.y as f32 * sx - shape.hotspot_y as f32 * cs) / ppp,
+                    (vp.x + x * sx - shape.hotspot_x as f32 * cs) / ppp,
+                    (vp.y + y * sx - shape.hotspot_y as f32 * cs) / ppp,
                 );
                 Some((
                     tex.id(),
@@ -1981,6 +2109,25 @@ impl From<&Viewer> for OverlayState {
                 ))
             })
             .flatten();
+        let pointer_mark = v
+            .touchpad_pointer()
+            .filter(|_| {
+                remote_cursor.is_none()
+                    && !v.relative()
+                    && (v
+                        .host_cursor
+                        .is_none_or(|c| !v.egui_cursors.contains_key(&c.shape))
+                        || v.touch_pointer
+                            .is_some_and(|(_, at)| at.elapsed() < POINTER_SETTLES))
+            })
+            .and_then(|(x, y)| {
+                let (vp, surface) = (v.viewport()?, v.surface.as_ref()?);
+                let ppp = v.egui_ctx.pixels_per_point();
+                Some(egui::pos2(
+                    (vp.x + x * vp.w / surface.width as f32) / ppp,
+                    (vp.y + y * vp.h / surface.height as f32) / ppp,
+                ))
+            });
         OverlayState {
             host_name: v.host_name.clone(),
             shortcut: v.shortcuts.menu().to_string(),
@@ -2027,6 +2174,8 @@ impl From<&Viewer> for OverlayState {
                 (None, None) => None,
             },
             remote_cursor,
+            pointer_mark,
+            touch_scheme: v.in_force.touch.clone(),
             menu_button: v.in_force.menu_button.clone(),
             menu_button_pos: v.config.menu_button_pos,
             menu_button_scale: v.config.menu_button_scale.clamp(0.5, 2.5),
@@ -2150,6 +2299,18 @@ fn overlay(ctx: &egui::Context, s: &OverlayState, settings: &mut MenuSettings) -
         return actions;
     }
 
+    if let Some(pos) = s.pointer_mark {
+        let p = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::unique("pointer-mark"),
+        ));
+        p.circle(
+            pos,
+            7.0,
+            egui::Color32::from_white_alpha(90),
+            egui::Stroke::new(1.5, egui::Color32::from_black_alpha(180)),
+        );
+    }
     if let Some((tex, size, pos)) = s.remote_cursor {
         ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
@@ -2501,6 +2662,16 @@ fn quick_menu(ui: &mut egui::Ui, s: &OverlayState, actions: &mut Vec<Action>) {
             actions.push(Action::ResetZoom);
             ui.close();
         }
+        // Without a picture it is always a touchpad.
+        if s.input_only.is_none() {
+            ui.separator();
+            for (key, label) in crate::config::TOUCH_SCHEMES {
+                if item(ui, label, None, Mark::Radio(s.touch_scheme == key)) {
+                    actions.push(Action::SetTouch(key));
+                    ui.close();
+                }
+            }
+        }
         ui.separator();
     }
     if item(ui, "Settings…", Some(Command::Menu), Mark::None) {
@@ -2762,15 +2933,7 @@ impl ApplicationHandler<UiEvent> for Viewer {
         {
             self.motion.0 += delta.0;
             self.motion.1 += delta.1;
-            let (dx, dy) = (self.motion.0.trunc(), self.motion.1.trunc());
-            self.motion.0 -= dx;
-            self.motion.1 -= dy;
-            if dx != 0.0 || dy != 0.0 {
-                self.session.input(InputEvent::MouseMotion {
-                    dx: dx as i32,
-                    dy: dy as i32,
-                });
-            }
+            self.send_motion();
         }
     }
 

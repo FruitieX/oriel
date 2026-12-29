@@ -8,8 +8,8 @@ use oriel_proto::{Codec, VirtualMode};
 use crate::{
     config::{
         CAPTURE_CHOICES, CODEC_CHOICES, CODER_CHOICES, ClientConfig, HostPrefs, MENU_BUTTON_STYLES,
-        MOUSE_MODES, RATE_SENSITIVITIES, Resolution, SMOOTHING_CHOICES, WARNING_STYLES,
-        codec_choice_strings, format_resolution, format_virtual_mode,
+        MOUSE_MODES, RATE_SENSITIVITIES, Resolution, SMOOTHING_CHOICES, TOUCH_SCHEMES,
+        WARNING_STYLES, codec_choice_strings, format_resolution, format_virtual_mode,
     },
     keymap::{Command, Shortcut},
     theme::{self, AMBER},
@@ -171,6 +171,36 @@ impl Panel {
                 |h| &mut h.mouse,
                 &MOUSE_MODES,
             );
+            if cfg!(target_os = "android") {
+                rows.choice(
+                    ui,
+                    "Touch",
+                    "Tap and drag, Tap and scroll: tap what you want to click; dragging \
+                     holds the left button or scrolls (then hold before dragging). \
+                     Touchpad: slide anywhere to move the pointer, tap to click, tap \
+                     and then slide to drag.",
+                    |c| c.touch.clone(),
+                    |c, v| c.touch = v,
+                    |h| &mut h.touch,
+                    &TOUCH_SCHEMES,
+                );
+                rows.row(
+                    ui,
+                    "Pointer speed",
+                    "How far the pointer moves when touch works as a touchpad",
+                    |c| c.touchpad_speed,
+                    |c, v| c.touchpad_speed = v,
+                    |h| &mut h.touchpad_speed,
+                    |ui, v, _| {
+                        ui.add(
+                            egui::Slider::new(v, 0.25..=4.0)
+                                .logarithmic(true)
+                                .step_by(0.05)
+                                .suffix("×"),
+                        );
+                    },
+                );
+            }
             rows.row(
                 ui,
                 "Scroll speed",

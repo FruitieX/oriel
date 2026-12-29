@@ -184,11 +184,24 @@ The Android app (Android 9 and newer) connects to computers, and can also
 share the phone's own screen. Video decodes in hardware (MediaCodec, asking
 for low-latency decoding); PyroWave is desktop-only.
 
-- Tap: click. Drag: hold the left button. Long press or two-finger tap:
-  right click.
+- What touches do is up to you, in the quick menu (for this computer) or
+  Settings → Input (also for all of them):
+
+  | | Tap and drag | Tap and scroll | Touchpad |
+  | --- | --- | --- | --- |
+  | Tap | click there | click there | click at the pointer |
+  | Drag | hold the left button | scroll | move the pointer |
+  | Drag with the left button | drag | hold, then drag | tap, then drag |
+  | Long press | right click | right click (on lifting) | right click |
+
+- In all of them a two-finger tap right clicks and a three-finger tap
+  middle clicks.
 - Two fingers pinch to zoom and pan the picture (zoom is local; the
   quick menu resets it); while the whole picture fits, they scroll. Three
-  fingers scroll.
+  fingers scroll. On the touchpad two fingers always scroll or zoom, and a
+  zoomed picture follows the pointer, which moves more finely the further
+  you zoom in. "Pointer speed" is in Settings → Input.
+- With "input only" (no picture) the whole screen is a touchpad.
 - The keyboard button (bottom left) shows the phone's keyboard; what it
   types goes to the host as text, whatever the host's keyboard layout. A
   row above it adds Esc, Tab, arrows and Ctrl/Alt/Shift/Win, which latch

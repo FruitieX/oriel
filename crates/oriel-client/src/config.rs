@@ -47,6 +47,11 @@ pub struct ClientConfig {
     pub capture: String,
     /// "auto", "desktop" or "captured".
     pub mouse: String,
+    /// What touches do: "direct", "scroll" or "touchpad" (see
+    /// [`TOUCH_SCHEMES`]).
+    pub touch: String,
+    /// How far the pointer goes in the touchpad scheme.
+    pub touchpad_speed: f32,
     /// Multiplier for horizontal and vertical scroll input.
     pub scroll_speed: f32,
     /// Scroll the other way round.
@@ -113,6 +118,8 @@ pub struct HostPrefs {
     pub capture: Option<String>,
     pub max_fps: Option<u32>,
     pub mouse: Option<String>,
+    pub touch: Option<String>,
+    pub touchpad_speed: Option<f32>,
     pub scroll_speed: Option<f32>,
     pub invert_scroll: Option<bool>,
     pub gamepads: Option<bool>,
@@ -165,6 +172,8 @@ pub struct Effective {
     pub capture: String,
     pub max_fps: u32,
     pub mouse: String,
+    pub touch: String,
+    pub touchpad_speed: f32,
     /// Multiplier for horizontal and vertical scroll input.
     pub scroll_speed: f32,
     /// Scroll the other way round.
@@ -220,6 +229,13 @@ pub const MOUSE_MODES: [(&str, &str); 3] = [
     ("auto", "Automatic"),
     ("desktop", "Desktop"),
     ("captured", "Captured (games)"),
+];
+
+/// What touches do (see `crate::touch::Scheme`), as (key, label).
+pub const TOUCH_SCHEMES: [(&str, &str); 3] = [
+    ("direct", "Tap and drag"),
+    ("scroll", "Tap and scroll"),
+    ("touchpad", "Touchpad"),
 ];
 
 /// The `codecs` list stored in client.toml for a choice key.
@@ -391,6 +407,8 @@ impl Default for ClientConfig {
             encoding: "hardware".into(),
             capture: "duplication".into(),
             mouse: "auto".into(),
+            touch: "direct".into(),
+            touchpad_speed: 1.0,
             scroll_speed: 1.0,
             invert_scroll: false,
             audio: true,
@@ -447,6 +465,20 @@ impl ClientConfig {
                 "captured".into()
             } else {
                 h.mouse.clone().unwrap_or_else(|| self.mouse.clone())
+            },
+            // Nor do places on the screen.
+            touch: if input_only {
+                "touchpad".into()
+            } else {
+                h.touch.clone().unwrap_or_else(|| self.touch.clone())
+            },
+            touchpad_speed: {
+                let speed = h.touchpad_speed.unwrap_or(self.touchpad_speed);
+                if speed.is_finite() {
+                    speed.clamp(0.25, 4.0)
+                } else {
+                    1.0
+                }
             },
             scroll_speed: {
                 let speed = h.scroll_speed.unwrap_or(self.scroll_speed);
@@ -663,6 +695,22 @@ mod tests {
             c.host_mut("pc").scroll_speed = Some(stored);
             assert_eq!(c.effective(Some("pc")).scroll_speed, expected);
         }
+    }
+
+    #[test]
+    fn touch_scheme_defaults_and_overrides() {
+        let mut c: ClientConfig = toml::from_str("").unwrap();
+        assert_eq!(c.effective(Some("pc")).touch, "direct");
+        c.touch = "touchpad".into();
+        c.host_mut("pc").touch = Some("scroll".into());
+        c.host_mut("pc").touchpad_speed = Some(100.0);
+        let mut c: ClientConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(c.effective(Some("pc")).touch, "scroll");
+        assert_eq!(c.effective(Some("pc")).touchpad_speed, 4.0);
+        assert_eq!(c.effective(Some("other")).touch, "touchpad");
+        // Without a picture there is nothing to touch.
+        c.host_mut("pc").input_only = Some(true);
+        assert_eq!(c.effective(Some("pc")).touch, "touchpad");
     }
 
     #[test]
