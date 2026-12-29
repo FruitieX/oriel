@@ -32,6 +32,11 @@ const TAP_DRAG: Duration = Duration::from_millis(180);
 const AIMING: Duration = Duration::from_millis(150);
 /// Touchpad: how long to measure the finger's speed over.
 const SPEED_WINDOW_MS: f32 = 16.0;
+/// Scrolling goes on after a flick, slowing down by 1/e in this long.
+const FLING_SLOWS_MS: f32 = 325.0;
+const FLING_TICK: Duration = Duration::from_millis(8);
+/// Fingers that rested this long before lifting did not flick.
+const FLING_FRESH: Duration = Duration::from_millis(60);
 pub const MAX_ZOOM: f32 = 8.0;
 
 /// What touches do (see the module's description).
@@ -62,6 +67,8 @@ pub fn gain(speed: f32) -> f32 {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     MoveTo(f32, f32),
+    /// Tell the finger something happened: held long enough, or a drag began.
+    Haptic,
     /// Touchpad: move the pointer by this much finger motion, made at
     /// `speed` pixels per millisecond.
     MoveBy {
@@ -79,6 +86,16 @@ pub enum Action {
         moved: (f32, f32),
         scale: f32,
     },
+}
+
+/// Scrolling (or panning) that goes on by itself.
+#[derive(Debug, Clone, Copy)]
+struct Fling {
+    /// Pixels per millisecond.
+    velocity: (f32, f32),
+    at: Instant,
+    /// Where the fingers were, if two of them panned or scrolled.
+    pair: Option<(f32, f32)>,
 }
 
 /// Which one of the two the fingers on a touchpad do.
@@ -138,8 +155,18 @@ pub struct Gestures {
     speed: f32,
     measured: Option<Instant>,
     travelled: f32,
+    /// The same for scrolling, in both directions.
+    flick: (f32, f32),
+    flick_measured: Option<Instant>,
+    flick_travelled: (f32, f32),
+    fling: Option<Fling>,
+    /// The finger came down to stop a fling: it does not click.
+    caught: bool,
     /// A long press is due; it waits for touches that are still queued.
     due: bool,
+    /// A mouse button is held by other means: a finger on the touchpad only
+    /// moves the pointer.
+    steady: bool,
     /// Movement below this (pixels) is still a tap.
     slop: f32,
 }
@@ -162,7 +189,13 @@ impl Gestures {
             speed: 0.0,
             measured: None,
             travelled: 0.0,
+            flick: (0.0, 0.0),
+            flick_measured: None,
+            flick_travelled: (0.0, 0.0),
+            fling: None,
+            caught: false,
             due: false,
+            steady: false,
             slop,
         }
     }
@@ -178,6 +211,14 @@ impl Gestures {
         }
         self.scheme = scheme;
         self.cancel()
+    }
+
+    /// Whether a mouse button is held by other means (see `steady`).
+    pub fn set_steady(&mut self, on: bool) {
+        self.steady = on;
+        if on && self.scheme == Scheme::Touchpad && matches!(self.mode, Mode::Pending { .. }) {
+            self.mode = Mode::Moving;
+        }
     }
 
     /// The left button is held by the gesture.
@@ -207,6 +248,68 @@ impl Gestures {
         }
     }
 
+    /// Scrolled by `by`: remember how fast.
+    fn scrolled(&mut self, by: (f32, f32), now: Instant) {
+        self.flick_travelled.0 += by.0;
+        self.flick_travelled.1 += by.1;
+        let since = *self.flick_measured.get_or_insert(now);
+        let ms = now.duration_since(since).as_secs_f32() * 1000.0;
+        if ms >= SPEED_WINDOW_MS {
+            let blend = |v: f32, d: f32| v + (d / ms - v) * 0.6;
+            self.flick.0 = blend(self.flick.0, self.flick_travelled.0);
+            self.flick.1 = blend(self.flick.1, self.flick_travelled.1);
+            self.flick_measured = Some(now);
+            self.flick_travelled = (0.0, 0.0);
+        }
+    }
+
+    /// The fingers that scrolled lift: go on if they were fast.
+    fn let_go(&mut self, pair: Option<(f32, f32)>, now: Instant) {
+        let fresh = self
+            .flick_measured
+            .take()
+            .is_some_and(|t| now.duration_since(t) < FLING_FRESH);
+        let velocity = std::mem::take(&mut self.flick);
+        self.flick_travelled = (0.0, 0.0);
+        if fresh && dist(velocity, (0.0, 0.0)) > self.slop / 60.0 {
+            self.fling = Some(Fling {
+                velocity,
+                at: now,
+                pair,
+            });
+        }
+    }
+
+    /// Stop scrolling by itself.
+    pub fn stop_fling(&mut self) {
+        self.fling = None;
+    }
+
+    fn fling_on(&mut self, now: Instant) -> Option<Action> {
+        let f = self.fling.as_mut()?;
+        let ms = now.saturating_duration_since(f.at).as_secs_f32() * 1000.0;
+        if ms < FLING_TICK.as_secs_f32() * 1000.0 {
+            return None;
+        }
+        let slowed = (-ms / FLING_SLOWS_MS).exp();
+        let by = |v: f32| v * FLING_SLOWS_MS * (1.0 - slowed);
+        let moved = (by(f.velocity.0), by(f.velocity.1));
+        f.velocity = (f.velocity.0 * slowed, f.velocity.1 * slowed);
+        f.at = now;
+        let action = match f.pair {
+            Some(mid) => Action::Pinch {
+                mid,
+                moved,
+                scale: 1.0,
+            },
+            None => Action::Scroll(moved.0, moved.1),
+        };
+        if dist(f.velocity, (0.0, 0.0)) < self.slop / 800.0 {
+            self.fling = None;
+        }
+        Some(action)
+    }
+
     pub fn active(&self) -> bool {
         !self.fingers.is_empty()
     }
@@ -214,11 +317,13 @@ impl Gestures {
     /// When `tick` has something to do (a pending long press, or a tap's
     /// button to release).
     pub fn deadline(&self) -> Option<Instant> {
-        match self.mode {
-            Mode::Pending { since } => Some(since + LONG_PRESS),
+        let mode = match self.mode {
+            Mode::Pending { since } if !self.caught => Some(since + LONG_PRESS),
             Mode::Tapped { since } => Some(since + TAP_DRAG),
             _ => None,
-        }
+        };
+        let fling = self.fling.map(|f| f.at + FLING_TICK);
+        [mode, fling].into_iter().flatten().min()
     }
 
     pub fn down(&mut self, id: u64, pos: (f32, f32), now: Instant) -> Vec<Action> {
@@ -229,13 +334,21 @@ impl Gestures {
             start: pos,
             pos,
         });
+        let flung = self.fling.take().is_some();
+        self.flick = (0.0, 0.0);
+        self.flick_measured = Some(now);
+        self.flick_travelled = (0.0, 0.0);
         if self.fingers.len() == 1 {
+            self.caught = flung;
             self.speed = 0.0;
             self.measured = Some(now);
             self.travelled = 0.0;
             self.due = false;
         }
         match (self.mode, self.fingers.len()) {
+            (Mode::Idle, 1) if self.steady && self.scheme == Scheme::Touchpad => {
+                self.mode = Mode::Moving;
+            }
             (Mode::Idle, 1) => self.mode = Mode::Pending { since: now },
             (Mode::Tapped { .. }, 1) => self.mode = Mode::Again,
             (
@@ -255,7 +368,8 @@ impl Gestures {
                 self.mode = Mode::Multi {
                     since: now,
                     most: self.fingers.len(),
-                    moved: matches!(self.mode, Mode::Dragging | Mode::Scrolling | Mode::Moving),
+                    moved: self.caught
+                        || matches!(self.mode, Mode::Dragging | Mode::Scrolling | Mode::Moving),
                 };
                 for f in &mut self.fingers {
                     f.start = f.pos;
@@ -298,6 +412,7 @@ impl Gestures {
             Mode::Again => {
                 if dist(self.fingers[0].start, pos) > self.slop / 3.0 {
                     self.mode = Mode::Dragging;
+                    out.push(Action::Haptic);
                     out.push(self.move_by(step, now));
                 }
             }
@@ -310,10 +425,14 @@ impl Gestures {
                     // The host scrolls what is under its pointer.
                     out.push(Action::MoveTo(f.start.0, f.start.1));
                     out.push(Action::Scroll(step.0, step.1));
+                    self.scrolled(step, now);
                     self.mode = Mode::Scrolling;
                 }
             }
-            Mode::Scrolling => out.push(Action::Scroll(step.0, step.1)),
+            Mode::Scrolling => {
+                out.push(Action::Scroll(step.0, step.1));
+                self.scrolled(step, now);
+            }
             Mode::Pending { .. } | Mode::Held => {
                 let f = self.fingers[0];
                 if dist(f.start, f.pos) > self.slop {
@@ -341,11 +460,12 @@ impl Gestures {
                 let (a1, b1) = (self.fingers[0].pos, self.fingers[1].pos);
                 let (m0, m1) = (mid(a0, b0), mid(a1, b1));
                 let delta = (m1.0 - m0.0, m1.1 - m0.1);
+                self.scrolled(delta, now);
+                let (a, b) = (self.fingers[0], self.fingers[1]);
+                let spread = (dist(a.pos, b.pos) - dist(a.start, b.start)).abs();
                 if self.fingers.len() >= 3 {
                     out.push(Action::Scroll(delta.0, delta.1));
                 } else if self.scheme == Scheme::Touchpad && self.pair != Pair::Zoom {
-                    let (a, b) = (self.fingers[0], self.fingers[1]);
-                    let spread = (dist(a.pos, b.pos) - dist(a.start, b.start)).abs();
                     // Fingers are reported one after the other, so moving
                     // together also spreads them a little at first.
                     if self.pair == Pair::Undecided && spread > self.slop * 2.0 {
@@ -359,6 +479,9 @@ impl Gestures {
                         out.push(Action::Scroll(delta.0, delta.1));
                     }
                 } else {
+                    if spread > self.slop * 2.0 {
+                        self.pair = Pair::Zoom;
+                    }
                     let scale = dist(a1, b1) / dist(a0, b0).max(1.0);
                     out.push(Action::Pinch {
                         mid: m1,
@@ -379,6 +502,19 @@ impl Gestures {
         };
         let finger = self.fingers.remove(i);
         match self.mode {
+            Mode::Scrolling => self.let_go(None, now),
+            // The first of the two that scrolled lifts.
+            Mode::Multi { moved: true, .. } if self.fingers.len() == 1 => {
+                let other = self.fingers[0].pos;
+                match (self.scheme, self.pair) {
+                    (_, Pair::Zoom) => {}
+                    (Scheme::Touchpad, Pair::Undecided) => {}
+                    (Scheme::Touchpad, _) => self.let_go(None, now),
+                    _ => self.let_go(Some(mid(finger.pos, other)), now),
+                }
+            }
+            // It only stopped the scrolling.
+            Mode::Pending { .. } | Mode::Held if self.caught => {}
             Mode::Pending { .. } if self.scheme == Scheme::Touchpad => {
                 out.push(Action::Button(MouseButton::Left, true));
                 self.mode = Mode::Tapped { since: now };
@@ -440,13 +576,21 @@ impl Gestures {
             Vec::new()
         };
         self.fingers.clear();
+        self.fling = None;
         self.mode = Mode::Idle;
         out
     }
 
     /// A finger held still long enough is a right click, and a tap on the
-    /// touchpad that no drag follows ends.
+    /// touchpad that no drag follows ends. Flicked scrolling goes on here
+    /// too.
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
+        let mut out: Vec<Action> = self.fling_on(now).into_iter().collect();
+        out.extend(self.hold(now));
+        out
+    }
+
+    fn hold(&mut self, now: Instant) -> Vec<Action> {
         if let Mode::Tapped { since } = self.mode
             && now.duration_since(since) >= TAP_DRAG
         {
@@ -454,6 +598,7 @@ impl Gestures {
             return vec![Action::Button(MouseButton::Left, false)];
         }
         if let Mode::Pending { since } = self.mode
+            && !self.caught
             && now.duration_since(since) >= LONG_PRESS
             && let Some(f) = self.fingers.first()
         {
@@ -464,10 +609,11 @@ impl Gestures {
             }
             if self.scheme == Scheme::Scroll {
                 self.mode = Mode::Held;
-                return Vec::new();
+                return vec![Action::Haptic];
             }
             self.mode = Mode::Done;
             let mut out = vec![
+                Action::Haptic,
                 Action::Button(MouseButton::Right, true),
                 Action::Button(MouseButton::Right, false),
             ];
@@ -629,7 +775,7 @@ mod tests {
         g.down(1, (5.0, 5.0), t0);
         assert!(g.tick(at(t0, 200)).is_empty());
         assert!(g.tick(at(t0, 600)).is_empty());
-        assert_eq!(g.tick(at(t0, 601)).len(), 3);
+        assert_eq!(g.tick(at(t0, 601)).len(), 4);
         assert!(g.tick(at(t0, 700)).is_empty());
         assert!(g.moved(1, (50.0, 50.0), t0).is_empty());
         assert!(g.up(1, at(t0, 800)).is_empty());
@@ -756,7 +902,9 @@ mod tests {
         g.down(1, (0.0, 0.0), at(t0, 120));
         // The button stays held past the tap's end.
         assert!(g.tick(at(t0, 900)).is_empty());
-        assert!(is_move(&g.moved(1, (20.0, 0.0), at(t0, 910)), (20.0, 0.0)));
+        let a = g.moved(1, (20.0, 0.0), at(t0, 910));
+        assert_eq!(a[0], Action::Haptic);
+        assert!(is_move(&a[1..], (20.0, 0.0)));
         assert_eq!(g.up(1, at(t0, 1000)), vec![RELEASE]);
         assert!(g.tick(at(t0, 2000)).is_empty());
 
@@ -830,10 +978,11 @@ mod tests {
             vec![Action::Scroll(0.0, 5.0)]
         );
         assert!(g.up(1, at(t0, 40)).is_empty());
+        g.stop_fling();
 
         g.down(1, (5.0, 5.0), at(t0, 1000));
         assert!(g.tick(at(t0, 1600)).is_empty());
-        assert!(g.tick(at(t0, 1601)).is_empty());
+        assert_eq!(g.tick(at(t0, 1601)), vec![Action::Haptic]);
         assert_eq!(
             g.moved(1, (45.0, 5.0), at(t0, 1700)),
             vec![Action::MoveTo(5.0, 5.0), PRESS, Action::MoveTo(45.0, 5.0)]
@@ -845,6 +994,98 @@ mod tests {
         g.tick(at(t0, 3600));
         g.tick(at(t0, 3601));
         assert_eq!(g.up(1, at(t0, 3700)).len(), 3);
+    }
+
+    /// Scroll by a finger at 1 pixel per millisecond and lift it.
+    fn flick(g: &mut Gestures, t0: Instant, rest: u64) -> Instant {
+        g.down(1, (50.0, 0.0), t0);
+        for i in 1..=10u64 {
+            g.moved(1, (50.0, i as f32 * 20.0), at(t0, i * 20));
+        }
+        let up = at(t0, 200 + rest);
+        g.up(1, up);
+        up
+    }
+
+    #[test]
+    fn a_flick_scrolls_on_and_a_touch_stops_it() {
+        let t0 = Instant::now();
+        let mut g = Gestures::new(12.0, Scheme::Scroll);
+        let up = flick(&mut g, t0, 0);
+        let mut total = 0.0;
+        let mut last = f32::MAX;
+        let mut t = up;
+        while let Some(due) = g.deadline() {
+            t = due;
+            for a in g.tick(t) {
+                let Action::Scroll(x, y) = a else {
+                    panic!("{a:?}");
+                };
+                assert_eq!(x, 0.0);
+                assert!(y > 0.0 && y <= last, "slows down: {y} after {last}");
+                last = y;
+                total += y;
+            }
+        }
+        // All of it: speed times the time constant.
+        assert!((250.0..330.0).contains(&total), "{total}");
+        assert!(t.duration_since(up) < Duration::from_secs(3));
+
+        // A tap stops it without clicking, even held.
+        flick(&mut g, at(t0, 10_000), 0);
+        assert!(g.deadline().is_some());
+        g.down(1, (0.0, 0.0), at(t0, 10_300));
+        assert_eq!(g.deadline(), None);
+        assert!(g.tick(at(t0, 11_000)).is_empty());
+        assert!(g.up(1, at(t0, 11_010)).is_empty());
+        // The next one clicks.
+        g.down(1, (0.0, 0.0), at(t0, 12_000));
+        assert_eq!(g.up(1, at(t0, 12_010)).len(), 3);
+
+        // A finger that rested first does not flick.
+        flick(&mut g, at(t0, 20_000), 200);
+        assert_eq!(g.deadline(), None);
+    }
+
+    #[test]
+    fn with_a_button_held_the_touchpad_only_moves() {
+        let t0 = Instant::now();
+        let mut g = Gestures::new(12.0, Scheme::Touchpad);
+        g.set_steady(true);
+        g.down(1, (0.0, 0.0), t0);
+        // Neither a long press nor a tap, and no slop.
+        assert_eq!(g.deadline(), None);
+        assert!(g.tick(at(t0, 900)).is_empty());
+        assert!(is_move(&g.moved(1, (2.0, 0.0), at(t0, 910)), (2.0, 0.0)));
+        assert!(g.up(1, at(t0, 950)).is_empty());
+        g.set_steady(false);
+        g.down(1, (0.0, 0.0), at(t0, 2000));
+        assert_eq!(g.up(1, at(t0, 2050)), vec![PRESS]);
+    }
+
+    #[test]
+    fn two_finger_flicks() {
+        let t0 = Instant::now();
+        for scheme in [Scheme::Direct, Scheme::Touchpad] {
+            let mut g = Gestures::new(12.0, scheme);
+            g.down(1, (0.0, 0.0), t0);
+            g.down(2, (100.0, 0.0), t0);
+            for i in 1..=10u64 {
+                g.moved(1, (0.0, i as f32 * 20.0), at(t0, i * 20));
+                g.moved(2, (100.0, i as f32 * 20.0), at(t0, i * 20));
+            }
+            g.up(1, at(t0, 205));
+            g.up(2, at(t0, 210));
+            let a = g.tick(at(t0, 221));
+            match (scheme, &a[..]) {
+                (Scheme::Touchpad, [Action::Scroll(_, y)]) => assert!(*y > 5.0),
+                // Pans when zoomed in.
+                (_, [Action::Pinch { moved, scale, .. }]) => {
+                    assert!(moved.1 > 5.0 && *scale == 1.0);
+                }
+                _ => panic!("{a:?}"),
+            }
+        }
     }
 
     #[test]

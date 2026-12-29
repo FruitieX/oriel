@@ -200,6 +200,33 @@ impl Panel {
                         );
                     },
                 );
+                rows.toggle(
+                    ui,
+                    "Mouse buttons",
+                    "Show them when touch is a touchpad",
+                    "Hold a button on the screen while another finger moves the pointer",
+                    |c| c.touch_buttons,
+                    |c, v| c.touch_buttons = v,
+                    |h| &mut h.touch_buttons,
+                );
+                rows.toggle(
+                    ui,
+                    "Key row",
+                    "Show it without the keyboard too",
+                    "Keys that phones lack, above the keyboard",
+                    |c| c.key_row_always,
+                    |c, v| c.key_row_always = v,
+                    |h| &mut h.key_row_always,
+                );
+                rows.row(
+                    ui,
+                    "Keys in it",
+                    "Tap a key to move or remove it",
+                    |c| c.key_row.clone(),
+                    |c, v| c.key_row = v,
+                    |h| &mut h.key_row,
+                    key_row_editor,
+                );
             }
             rows.row(
                 ui,
@@ -1115,6 +1142,80 @@ fn grid(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
         .spacing([16.0, 10.0])
         .min_col_width(110.0)
         .show(ui, add);
+}
+
+/// The keys of a key row, each with a menu to move or remove it, and
+/// choices to add more: ready ones, or a key for the modifiers ticked.
+fn key_row_editor(ui: &mut Ui, row: &mut String, width: f32) {
+    use crate::keymap::{DEFAULT_KEY_ROW, KEY_ROW_CHOICES, RowKey, key_row, row_key};
+    let mut keys: Vec<String> = key_row(row).into_iter().map(|(label, _)| label).collect();
+    let before = keys.clone();
+    ui.vertical(|ui| {
+        ui.set_max_width(width);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            for (i, key) in before.iter().enumerate() {
+                ui.menu_button(key, |ui| {
+                    if i > 0 && ui.button("Move left").clicked() {
+                        keys.swap(i, i - 1);
+                    }
+                    if i + 1 < before.len() && ui.button("Move right").clicked() {
+                        keys.swap(i, i + 1);
+                    }
+                    if ui.button("Remove").clicked() {
+                        keys.remove(i);
+                    }
+                });
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let id = ui.scope_id().with("key-row-modifiers");
+            let mut on: [bool; 4] = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+            let names = ["Ctrl", "Alt", "Shift", "Win"];
+            let prefix: String = names
+                .iter()
+                .zip(on)
+                .filter(|(_, on)| *on)
+                .map(|(name, _)| format!("{name}+"))
+                .collect();
+            egui::ComboBox::from_id_salt("key-row-add")
+                .selected_text(if prefix.is_empty() {
+                    "Add…".to_string()
+                } else {
+                    format!("Add {prefix}…")
+                })
+                .show_ui(ui, |ui| {
+                    let plain = |k: &&&str| {
+                        prefix.is_empty()
+                            || matches!(row_key(k), Some(RowKey::Chord(c)) if c.len() == 1)
+                    };
+                    let characters = ('A'..='Z').chain('0'..='9').map(String::from);
+                    let named = KEY_ROW_CHOICES.iter().filter(plain).map(|k| k.to_string());
+                    // Alone, letters are what the keyboard is for.
+                    let characters = characters.filter(|_| !prefix.is_empty());
+                    for key in characters.chain(named) {
+                        let key = format!("{prefix}{key}");
+                        if ui.selectable_label(false, &key).clicked() {
+                            keys.push(key);
+                            on = [false; 4];
+                        }
+                    }
+                });
+            for (name, on) in names.iter().zip(&mut on) {
+                ui.toggle_value(on, *name);
+            }
+            ui.data_mut(|d| d.insert_temp(id, on));
+            if row.as_str() != DEFAULT_KEY_ROW && ui.small_button("Original keys").clicked() {
+                keys = key_row(DEFAULT_KEY_ROW)
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect();
+            }
+        });
+    });
+    if keys != before {
+        *row = keys.join(" ");
+    }
 }
 
 /// Rows that edit one setting: the default, or the host's override.

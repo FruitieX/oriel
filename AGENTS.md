@@ -103,6 +103,14 @@ Read [docs/architecture.md](docs/architecture.md) first.
   over JNI (`oriel-client/src/android.rs`, `oriel-android/src/share.rs`);
   the native methods are in `oriel-android/src/app.rs`. Keep the
   signatures in step.
+- Input does not come through winit, which makes touches of mice and drops
+  hovering, wheels, buttons and gamepads: `onCreate` gives up the native
+  input queue, `InputForwarder.kt` takes the activity's events, and
+  `oriel-client/src/android.rs` sends them on as `UiEvent::Input`, as winit
+  events where one exists. Android 16+ reports a mouse's back button only
+  as Back (`InputForwarder.back` tells them apart). Test with virtual
+  hardware: `adb root; adb shell uinput -` takes JSON commands (`register`,
+  `delay`, `inject`) for a keyboard, mouse or gamepad.
 - Push wake-ups (`Push.kt`) need the Firebase config from
   `google-services.json` (`ORIEL_GOOGLE_SERVICES_JSON` or
   `android/app/google-services.json`, not in git; `android-release.sh`

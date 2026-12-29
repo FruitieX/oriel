@@ -201,11 +201,27 @@ for low-latency decoding); PyroWave is desktop-only.
   fingers scroll. On the touchpad two fingers always scroll or zoom, and a
   zoomed picture follows the pointer, which moves more finely the further
   you zoom in. "Pointer speed" is in Settings → Input.
+- Scrolling goes on after a flick; a touch stops it (without clicking). The
+  phone vibrates when a long press counts and when a drag starts on the
+  touchpad, if touch feedback is on in Android's settings.
+- "Mouse buttons" (quick menu, for the touchpad) shows a left, a middle and
+  a right button: hold one while another finger moves the pointer.
 - With "input only" (no picture) the whole screen is a touchpad.
 - The keyboard button (bottom left) shows the phone's keyboard; what it
   types goes to the host as text, whatever the host's keyboard layout. A
   row above it adds Esc, Tab, arrows and Ctrl/Alt/Shift/Win, which latch
-  for the next key (Ctrl, then C).
+  for the next key (Ctrl, then C). "Key row" in the quick menu keeps it on
+  the screen without the keyboard, and Settings → Input changes its keys,
+  for all computers or for one: F-keys, or combinations such as Ctrl+C and
+  Alt+Tab.
+- A mouse, touchpad or keyboard connected to the phone works as on a
+  computer, with the host's pointer shape, all mouse buttons, the wheel and
+  oriel's shortcuts. When a game on the host captures the pointer, so does
+  the app. Android keeps some keys for itself, such as Alt+Tab and the
+  Windows key: put those on the key row.
+- Gamepads connected to the phone work as on a computer, with rumble where
+  Android can drive it. The microphone (Settings → Sound) works after
+  Android asks for permission; there is no echo cancellation, so use
+  headphones.
 - Back opens or closes the menu; "Fill the screen" hides the system bars.
-- The clipboard's text syncs both ways. Gamepads and the microphone are
-  not supported on Android yet.
+- The clipboard's text syncs both ways.

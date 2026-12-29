@@ -1424,8 +1424,29 @@ impl ApplicationHandler<UiEvent> for Launcher {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UiEvent) {
         #[cfg(target_os = "android")]
-        if matches!(event, UiEvent::Back) {
-            self.back();
+        match event {
+            UiEvent::Back => self.back(),
+            UiEvent::Input(input) => {
+                use crate::android::Input;
+                let Some((window, _, egui)) = &mut self.gfx else {
+                    return;
+                };
+                let id = window.id();
+                match input {
+                    Input::Touch(touch, _) => {
+                        self.window_event(event_loop, id, WindowEvent::Touch(touch));
+                    }
+                    Input::Window(event) if crate::android::is_mouse_back(&event) => self.back(),
+                    Input::Window(event) => self.window_event(event_loop, id, event),
+                    Input::Key(key) => {
+                        key.feed_egui(egui.egui_input_mut());
+                        window.request_redraw();
+                    }
+                    Input::Motion(..) | Input::Microphone(_) => {}
+                }
+                return;
+            }
+            _ => {}
         }
         // Take the news before the redraw: it can come before
         // `about_to_wait`.

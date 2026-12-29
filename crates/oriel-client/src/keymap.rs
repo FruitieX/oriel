@@ -208,6 +208,172 @@ pub fn hid_usage(key: KeyCode) -> Option<u16> {
     })
 }
 
+/// The USB HID usage of a Linux (evdev) key code, which is what Android
+/// calls a scan code.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn evdev_usage(code: i32) -> Option<u16> {
+    // From KEY_ESC (1); 0: not a key hosts know.
+    #[rustfmt::skip]
+    const FIRST: [u8; 127] = [
+        0x29, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, // Esc 1-9
+        0x27, 0x2D, 0x2E, 0x2A, 0x2B, 0x14, 0x1A, 0x08, 0x15, 0x17, // 0 - = Bksp Tab QWERT
+        0x1C, 0x18, 0x0C, 0x12, 0x13, 0x2F, 0x30, 0x28, 0xE0, 0x04, // YUIOP [ ] Enter Ctrl A
+        0x16, 0x07, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F, 0x33, 0x34, // SDFGHJKL ; '
+        0x35, 0xE1, 0x31, 0x1D, 0x1B, 0x06, 0x19, 0x05, 0x11, 0x10, // ` Shift \ ZXCVBNM
+        0x36, 0x37, 0x38, 0xE5, 0x55, 0xE2, 0x2C, 0x39, 0x3A, 0x3B, // , . / RShift KP* Alt Space Caps F1 F2
+        0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x53, 0x47, // F3-F10 NumLock ScrollLock
+        0x5F, 0x60, 0x61, 0x56, 0x5C, 0x5D, 0x5E, 0x57, 0x59, 0x5A, // KP 789- 456+ 12
+        0x5B, 0x62, 0x63, 0x00, 0x00, 0x64, 0x44, 0x45, 0x87, 0x00, // KP 30. - - 102nd F11 F12 Ro -
+        0x00, 0x8A, 0x88, 0x8B, 0x00, 0x58, 0xE4, 0x54, 0x46, 0xE6, // Henkan Kana Muhenkan KPEnter RCtrl KP/ SysRq RAlt
+        0x00, 0x4A, 0x52, 0x4B, 0x50, 0x4F, 0x4D, 0x51, 0x4E, 0x49, // Home Up PgUp Left Right End Down PgDn Ins
+        0x4C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x67, 0x00, 0x48, 0x00, // Del ... KP= Pause
+        0x00, 0x00, 0x00, 0x89, 0xE3, 0xE7, 0x65,                   // Yen Meta RMeta Compose
+    ];
+    match code {
+        1..=127 => Some(FIRST[code as usize - 1].into()).filter(|u| *u != 0),
+        183..=194 => Some(0x68 + (code - 183) as u16), // F13..F24
+        _ => None,
+    }
+}
+
+/// egui's name for the key with this HID usage.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn egui_key(usage: u16) -> Option<egui::Key> {
+    let name = match usage {
+        0x04..=0x1D => char::from(b'A' + (usage - 0x04) as u8).to_string(),
+        0x1E..=0x26 => char::from(b'1' + (usage - 0x1E) as u8).to_string(),
+        0x59..=0x61 => char::from(b'1' + (usage - 0x59) as u8).to_string(),
+        0x27 | 0x62 => "0".into(),
+        0x3A..=0x45 => format!("F{}", usage - 0x3A + 1),
+        0x68..=0x73 => format!("F{}", usage - 0x68 + 13),
+        _ => match usage {
+            0x28 | 0x58 => "Enter",
+            0x29 => "Escape",
+            0x2A => "Backspace",
+            0x2B => "Tab",
+            0x2C => "Space",
+            0x2D | 0x56 => "Minus",
+            0x2E => "Equals",
+            0x2F => "OpenBracket",
+            0x30 => "CloseBracket",
+            0x31 => "Backslash",
+            0x33 => "Semicolon",
+            0x34 => "Quote",
+            0x35 => "Backtick",
+            0x36 => "Comma",
+            0x37 => "Period",
+            0x38 => "Slash",
+            0x49 => "Insert",
+            0x4A => "Home",
+            0x4B => "PageUp",
+            0x4C => "Delete",
+            0x4D => "End",
+            0x4E => "PageDown",
+            0x4F => "ArrowRight",
+            0x50 => "ArrowLeft",
+            0x51 => "ArrowDown",
+            0x52 => "ArrowUp",
+            _ => return None,
+        }
+        .into(),
+    };
+    egui::Key::from_name(&name)
+}
+
+/// A key on the row touch screens show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowKey {
+    /// A modifier that latches for the next key (index into `app::STICKY`).
+    Latch(usize),
+    /// Keys to press together, the modifiers first.
+    Chord(Vec<u16>),
+}
+
+/// What the key row has unless changed.
+pub const DEFAULT_KEY_ROW: &str = "Esc Tab Ctrl Alt Shift Win Left Up Down Right";
+
+/// More for it, offered in the settings.
+pub const KEY_ROW_CHOICES: [&str; 43] = [
+    "Esc",
+    "Tab",
+    "Ctrl",
+    "Alt",
+    "Shift",
+    "Win",
+    "Left",
+    "Up",
+    "Down",
+    "Right",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "Insert",
+    "Delete",
+    "Enter",
+    "PrintScreen",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+    "Ctrl+C",
+    "Ctrl+V",
+    "Ctrl+X",
+    "Ctrl+Z",
+    "Ctrl+A",
+    "Ctrl+S",
+    "Ctrl+W",
+    "Ctrl+T",
+    "Alt+Tab",
+    "Alt+F4",
+    "Win+D",
+    "Win+Tab",
+    "Ctrl+Shift+Esc",
+];
+
+/// One entry of the key row, such as "F5", "Ctrl" or "Ctrl+Shift+T".
+pub fn row_key(text: &str) -> Option<RowKey> {
+    use oriel_proto::keys::*;
+    let latch = match text.to_ascii_lowercase().as_str() {
+        "ctrl" => Some(0),
+        "alt" => Some(1),
+        "shift" => Some(2),
+        "win" | "super" | "cmd" => Some(3),
+        _ => None,
+    };
+    if let Some(i) = latch {
+        return Some(RowKey::Latch(i));
+    }
+    let s = Shortcut::parse(text)?;
+    let mut keys: Vec<u16> = [
+        (s.ctrl, CONTROL_LEFT),
+        (s.alt, ALT_LEFT),
+        (s.shift, SHIFT_LEFT),
+        (s.logo, META_LEFT),
+    ]
+    .into_iter()
+    .filter_map(|(on, usage)| on.then_some(usage))
+    .collect();
+    keys.push(hid_usage(s.key)?);
+    Some(RowKey::Chord(keys))
+}
+
+/// The entries of a key row (separated by spaces), without those that are
+/// not keys.
+pub fn key_row(text: &str) -> Vec<(String, RowKey)> {
+    text.split_whitespace()
+        .filter_map(|t| Some((t.to_string(), row_key(t)?)))
+        .collect()
+}
+
 /// Viewer commands that can be bound to a shortcut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Command {
@@ -484,6 +650,63 @@ mod tests {
             assert!(Shortcut::parse(c.default_shortcut()).is_some(), "{c:?}");
         }
         assert!(Shortcut::parse("Ctrl+Alt").is_none());
+    }
+
+    #[test]
+    fn evdev_keys() {
+        for (code, key) in [
+            (1, KeyCode::Escape),
+            (16, KeyCode::KeyQ),
+            (30, KeyCode::KeyA),
+            (44, KeyCode::KeyZ),
+            (53, KeyCode::Slash),
+            (57, KeyCode::Space),
+            (68, KeyCode::F10),
+            (83, KeyCode::NumpadDecimal),
+            (86, KeyCode::IntlBackslash),
+            (88, KeyCode::F12),
+            (97, KeyCode::ControlRight),
+            (102, KeyCode::Home),
+            (111, KeyCode::Delete),
+            (119, KeyCode::Pause),
+            (125, KeyCode::SuperLeft),
+            (127, KeyCode::ContextMenu),
+            (183, KeyCode::F13),
+        ] {
+            assert_eq!(evdev_usage(code), hid_usage(key), "{key:?}");
+        }
+        assert_eq!(evdev_usage(0), None);
+        assert_eq!(evdev_usage(113), None); // Mute
+        // No usage twice.
+        let all: Vec<u16> = (1..=194).filter_map(evdev_usage).collect();
+        let unique: std::collections::HashSet<u16> = all.iter().copied().collect();
+        assert_eq!(all.len(), unique.len());
+    }
+
+    #[test]
+    fn egui_key_names_are_known() {
+        for usage in (0x04..=0x31).chain(0x33..=0x38).chain(0x3A..=0x45) {
+            assert!(egui_key(usage).is_some(), "{usage:#x}");
+        }
+        for usage in 0x49..=0x52 {
+            assert!(egui_key(usage).is_some(), "{usage:#x}");
+        }
+        assert_eq!(egui_key(0x04), Some(egui::Key::A));
+    }
+
+    #[test]
+    fn key_rows() {
+        for k in KEY_ROW_CHOICES {
+            assert!(row_key(k).is_some(), "{k}");
+        }
+        let row = key_row(DEFAULT_KEY_ROW);
+        assert_eq!(row.len(), 10);
+        assert_eq!(row[2], ("Ctrl".into(), RowKey::Latch(0)));
+        assert_eq!(
+            row_key("Ctrl+Shift+T"),
+            Some(RowKey::Chord(vec![0xE0, 0xE1, 0x17]))
+        );
+        assert_eq!(key_row("F5 nonsense  Alt+Tab").len(), 2);
     }
 
     #[test]

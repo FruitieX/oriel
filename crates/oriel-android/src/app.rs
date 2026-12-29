@@ -101,9 +101,9 @@ use jni::{
     EnvUnowned,
     errors::LogErrorAndDefault,
     objects::{JClass, JString},
-    sys::{jboolean, jint},
+    sys::{jboolean, jfloat, jint},
 };
-use oriel_client::android::{Insets, TextInput, push_input};
+use oriel_client::android::{self, Insets, TextInput, push_input};
 
 #[unsafe(no_mangle)]
 extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeText(
@@ -149,6 +149,16 @@ extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeKeyboardShown(
     shown: jboolean,
 ) {
     oriel_client::android::set_keyboard_shown(shown);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeMouseButton(
+    _env: EnvUnowned,
+    _class: JClass,
+    button: jint,
+    down: jboolean,
+) {
+    oriel_client::android::mouse_button(button, down);
 }
 
 #[unsafe(no_mangle)]
@@ -226,4 +236,126 @@ extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativePushToken(
     if let Ok(dir) = oriel_client::android::data_dir() {
         crate::share::push_token(oriel_net::Paths { config_dir: dir }, token);
     }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeTouch(
+    _env: EnvUnowned,
+    _class: JClass,
+    phase: jint,
+    id: jint,
+    x: jfloat,
+    y: jfloat,
+    age_ms: jint,
+) {
+    android::touch(phase, id, (x, y), age_ms);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeMouse(
+    _env: EnvUnowned,
+    _class: JClass,
+    x: jfloat,
+    y: jfloat,
+    buttons: jint,
+) {
+    android::mouse((x, y), buttons);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeMouseLeft(
+    _env: EnvUnowned,
+    _class: JClass,
+) {
+    android::mouse_left();
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeMouseMotion(
+    _env: EnvUnowned,
+    _class: JClass,
+    dx: jfloat,
+    dy: jfloat,
+    buttons: jint,
+) {
+    android::mouse_motion((dx, dy), buttons);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeWheel(
+    _env: EnvUnowned,
+    _class: JClass,
+    x: jfloat,
+    y: jfloat,
+) {
+    android::wheel(x, y);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeScroll(
+    _env: EnvUnowned,
+    _class: JClass,
+    dx: jfloat,
+    dy: jfloat,
+) {
+    android::scroll(dx, dy);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeHardwareKey(
+    _env: EnvUnowned,
+    _class: JClass,
+    scan_code: jint,
+    key_code: jint,
+    down: jboolean,
+    repeat: jboolean,
+    meta: jint,
+    char: jint,
+) -> jboolean {
+    android::hardware_key(scan_code, key_code, down, repeat, meta, char)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeGamepadKey(
+    _env: EnvUnowned,
+    _class: JClass,
+    device: jint,
+    key_code: jint,
+    down: jboolean,
+) {
+    android::gamepad_key(device, key_code, down);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeGamepadAxes(
+    mut env: EnvUnowned,
+    _class: JClass,
+    device: jint,
+    axes: jni::objects::JFloatArray,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let mut values = [0.0f32; 8];
+        axes.get_region(env, 0, &mut values)?;
+        android::gamepad_axes(device, values);
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeGamepadRemoved(
+    _env: EnvUnowned,
+    _class: JClass,
+    device: jint,
+) {
+    android::gamepad_removed(device);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_fruitiex_oriel_OrielActivity_nativeMicrophone(
+    _env: EnvUnowned,
+    _class: JClass,
+    granted: jboolean,
+) {
+    android::microphone_answer(granted);
 }

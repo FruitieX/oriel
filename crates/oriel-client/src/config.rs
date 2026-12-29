@@ -52,6 +52,12 @@ pub struct ClientConfig {
     pub touch: String,
     /// How far the pointer goes in the touchpad scheme.
     pub touchpad_speed: f32,
+    /// Show mouse buttons on the screen in the touchpad scheme.
+    pub touch_buttons: bool,
+    /// The extra keys touch screens show (see [`crate::keymap::key_row`]).
+    pub key_row: String,
+    /// Show them without the soft keyboard too.
+    pub key_row_always: bool,
     /// Multiplier for horizontal and vertical scroll input.
     pub scroll_speed: f32,
     /// Scroll the other way round.
@@ -120,6 +126,9 @@ pub struct HostPrefs {
     pub mouse: Option<String>,
     pub touch: Option<String>,
     pub touchpad_speed: Option<f32>,
+    pub touch_buttons: Option<bool>,
+    pub key_row: Option<String>,
+    pub key_row_always: Option<bool>,
     pub scroll_speed: Option<f32>,
     pub invert_scroll: Option<bool>,
     pub gamepads: Option<bool>,
@@ -174,6 +183,9 @@ pub struct Effective {
     pub mouse: String,
     pub touch: String,
     pub touchpad_speed: f32,
+    pub touch_buttons: bool,
+    pub key_row: String,
+    pub key_row_always: bool,
     /// Multiplier for horizontal and vertical scroll input.
     pub scroll_speed: f32,
     /// Scroll the other way round.
@@ -409,6 +421,9 @@ impl Default for ClientConfig {
             mouse: "auto".into(),
             touch: "direct".into(),
             touchpad_speed: 1.0,
+            touch_buttons: false,
+            key_row: crate::keymap::DEFAULT_KEY_ROW.into(),
+            key_row_always: false,
             scroll_speed: 1.0,
             invert_scroll: false,
             audio: true,
@@ -480,6 +495,9 @@ impl ClientConfig {
                     1.0
                 }
             },
+            touch_buttons: h.touch_buttons.unwrap_or(self.touch_buttons),
+            key_row: h.key_row.clone().unwrap_or_else(|| self.key_row.clone()),
+            key_row_always: h.key_row_always.unwrap_or(self.key_row_always),
             scroll_speed: {
                 let speed = h.scroll_speed.unwrap_or(self.scroll_speed);
                 if speed.is_finite() {
@@ -711,6 +729,26 @@ mod tests {
         // Without a picture there is nothing to touch.
         c.host_mut("pc").input_only = Some(true);
         assert_eq!(c.effective(Some("pc")).touch, "touchpad");
+    }
+
+    #[test]
+    fn key_row_defaults_and_overrides() {
+        let mut c: ClientConfig = toml::from_str("").unwrap();
+        let e = c.effective(Some("pc"));
+        assert_eq!(e.key_row, crate::keymap::DEFAULT_KEY_ROW);
+        assert!(!e.key_row_always && !e.touch_buttons);
+        c.key_row = "Esc F5".into();
+        c.touch_buttons = true;
+        c.host_mut("pc").key_row = Some("Ctrl+C".into());
+        c.host_mut("pc").key_row_always = Some(true);
+        let c: ClientConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        let (pc, other) = (c.effective(Some("pc")), c.effective(Some("other")));
+        assert_eq!((pc.key_row.as_str(), pc.key_row_always), ("Ctrl+C", true));
+        assert_eq!(
+            (other.key_row.as_str(), other.key_row_always),
+            ("Esc F5", false)
+        );
+        assert!(pc.touch_buttons);
     }
 
     #[test]

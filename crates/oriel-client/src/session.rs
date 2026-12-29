@@ -28,6 +28,9 @@ pub enum UiEvent {
     /// Android: Back (button or gesture), which arrives as a callback
     /// rather than a key from Android 13 on (see `OrielActivity`).
     Back,
+    /// Android: touches, the mouse, keys (see `crate::android`).
+    #[cfg(target_os = "android")]
+    Input(crate::android::Input),
     /// Background work (the hub account) has news for the launcher.
     Refresh,
     /// Keys were taken by the Windows keyboard hook.

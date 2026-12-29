@@ -1,21 +1,28 @@
 package org.fruitiex.oriel
 
+import android.annotation.TargetApi
 import android.app.NativeActivity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.input.InputManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.window.BackEvent
+import android.window.OnBackAnimationCallback
+import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
@@ -31,6 +38,9 @@ import android.widget.FrameLayout
  */
 class OrielActivity : NativeActivity() {
     private lateinit var sink: TextSink
+    private lateinit var input: InputForwarder
+    private lateinit var pointerTarget: PointerTarget
+    private var pointerCaptured = false
     private var keyboardShown = false
     private var askedAccessibility = false
     /** Started by a wake-up: share, then step aside. */
@@ -38,8 +48,16 @@ class OrielActivity : NativeActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // NativeActivity asked for the input queue: give it up, before the
+        // window is shown, so that input comes here (see InputForwarder).
+        window.takeInputQueue(null)
+        input = InputForwarder(window.decorView)
+        getSystemService(InputManager::class.java).registerInputDeviceListener(input, null)
         sink = TextSink(this)
         addContentView(sink, FrameLayout.LayoutParams(1, 1))
+        pointerTarget = PointerTarget(this)
+        addContentView(pointerTarget, FrameLayout.LayoutParams(1, 1))
+        pointerTarget.requestFocus()
         // Edge to edge (forced from Android 15): tell Rust what is covered.
         window.decorView.setOnApplyWindowInsetsListener { v, insets ->
             val shown: Boolean
@@ -65,6 +83,8 @@ class OrielActivity : NativeActivity() {
             }
             if (shown != keyboardShown) {
                 keyboardShown = shown
+                // Else a physical keyboard types through the input method.
+                if (!shown) pointerTarget.requestFocus()
                 nativeKeyboardShown(shown)
             }
             v.onApplyWindowInsets(insets)
@@ -74,7 +94,8 @@ class OrielActivity : NativeActivity() {
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-            ) { nativeBack() }
+                if (Build.VERSION.SDK_INT >= 34) BackWatcher() else OnBackInvokedCallback { input.back(false) },
+            )
         }
         Push.register(this)
         // Not over an unattended wake-up: nobody is there to answer.
@@ -94,6 +115,87 @@ class OrielActivity : NativeActivity() {
             if (Build.VERSION.SDK_INT >= 37) add(PERMISSION_LOCAL_NETWORK)
         }.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), REQUEST_PERMISSIONS)
+    }
+
+    override fun onRequestPermissionsResult(request: Int, names: Array<String>, results: IntArray) {
+        super.onRequestPermissionsResult(request, names, results)
+        if (request == REQUEST_MICROPHONE) nativeMicrophone(hasMicrophone())
+    }
+
+    fun hasMicrophone(): Boolean =
+        checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    /** Ask for the microphone; `nativeMicrophone` gets the answer. */
+    fun requestMicrophone() = runOnUiThread {
+        requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), REQUEST_MICROPHONE)
+    }
+
+    /** Tells swipes from buttons, which have no position. */
+    @TargetApi(34)
+    private inner class BackWatcher : OnBackAnimationCallback {
+        private var swiped = false
+
+        override fun onBackStarted(e: BackEvent) {
+            swiped = e.touchX > 0 || e.touchY > 0
+        }
+
+        override fun onBackCancelled() {
+            swiped = false
+        }
+
+        override fun onBackInvoked() {
+            input.back(!swiped)
+            swiped = false
+        }
+    }
+
+    // Input (see InputForwarder).
+
+    override fun dispatchTouchEvent(e: MotionEvent) = input.motion(e) || super.dispatchTouchEvent(e)
+
+    override fun dispatchGenericMotionEvent(e: MotionEvent) =
+        input.motion(e) || super.dispatchGenericMotionEvent(e)
+
+    override fun dispatchKeyEvent(e: KeyEvent) = input.key(e) || super.dispatchKeyEvent(e)
+
+    override fun onWindowFocusChanged(focused: Boolean) {
+        super.onWindowFocusChanged(focused)
+        if (!focused) return
+        input.unbuffered()
+        // Losing focus also loses the capture.
+        if (pointerCaptured) capturePointer(true)
+    }
+
+    /** Hide the mouse pointer and get its motion instead (games). */
+    fun capturePointer(on: Boolean) = runOnUiThread {
+        pointerCaptured = on
+        if (on) {
+            pointerTarget.requestFocus()
+            pointerTarget.requestPointerCapture()
+        } else {
+            pointerTarget.releasePointerCapture()
+        }
+    }
+
+    fun setPointer(hidden: Boolean, rgba: ByteArray?, width: Int, height: Int, hotX: Int, hotY: Int) =
+        runOnUiThread { input.setPointer(hidden, rgba, width, height, hotX, hotY) }
+
+    fun rumble(device: Int, strong: Int, weak: Int) = input.rumble(device, strong, weak)
+
+    /** A short buzz: a finger was held long enough, or a drag began. */
+    fun haptic() = runOnUiThread {
+        window.decorView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+    }
+
+    /** Has the focus while the keyboard is hidden, for pointer capture. */
+    private inner class PointerTarget(context: Context) : View(context) {
+        init {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            defaultFocusHighlightEnabled = false
+        }
+
+        override fun onCapturedPointerEvent(e: MotionEvent) = input.captured(e)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -255,6 +357,7 @@ class OrielActivity : NativeActivity() {
             imm.showSoftInput(sink, 0)
         } else {
             imm.hideSoftInputFromWindow(sink.windowToken, 0)
+            pointerTarget.requestFocus()
         }
     }
 
@@ -302,6 +405,9 @@ class OrielActivity : NativeActivity() {
         }
 
         override fun onCheckIsTextEditor() = true
+
+        override fun onCapturedPointerEvent(e: MotionEvent) =
+            (context as OrielActivity).input.captured(e)
 
         override fun onCreateInputConnection(info: EditorInfo): InputConnection {
             info.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -356,6 +462,7 @@ class OrielActivity : NativeActivity() {
         const val ACTION_WAKE = "org.fruitiex.oriel.WAKE_SHARE"
         private const val REQUEST_SHARE = 7
         private const val REQUEST_PERMISSIONS = 8
+        private const val REQUEST_MICROPHONE = 9
         /** Manifest.permission.ACCESS_LOCAL_NETWORK (API 37). */
         private const val PERMISSION_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
 
@@ -377,6 +484,41 @@ class OrielActivity : NativeActivity() {
 
         /** Back (button or gesture); see onCreate. */
         @JvmStatic external fun nativeBack()
+
+        /** A finger: 0 down, 1 moved, 2 up, 3 cancelled; `ageMs` ago. */
+        @JvmStatic external fun nativeTouch(phase: Int, id: Int, x: Float, y: Float, ageMs: Int)
+
+        /** The mouse is here, with these MotionEvent.BUTTON_* down. */
+        @JvmStatic external fun nativeMouse(x: Float, y: Float, buttons: Int)
+
+        @JvmStatic external fun nativeMouseLeft()
+
+        /** One of its buttons, when it comes without a place. */
+        @JvmStatic external fun nativeMouseButton(button: Int, down: Boolean)
+
+        /** The same while the pointer is captured, as motion. */
+        @JvmStatic external fun nativeMouseMotion(dx: Float, dy: Float, buttons: Int)
+
+        /** Wheel notches: right and up are positive. */
+        @JvmStatic external fun nativeWheel(x: Float, y: Float)
+
+        /** Scrolling by fingers, in pixels they moved. */
+        @JvmStatic external fun nativeScroll(dx: Float, dy: Float)
+
+        /** A physical key; false if it is not one Rust knows. */
+        @JvmStatic external fun nativeHardwareKey(
+            scanCode: Int, keyCode: Int, down: Boolean, repeat: Boolean, metaState: Int, char: Int,
+        ): Boolean
+
+        @JvmStatic external fun nativeGamepadKey(device: Int, keyCode: Int, down: Boolean)
+
+        /** X, Y, right X, right Y, left and right trigger, hat X and Y. */
+        @JvmStatic external fun nativeGamepadAxes(device: Int, axes: FloatArray)
+
+        @JvmStatic external fun nativeGamepadRemoved(device: Int)
+
+        /** The answer to `requestMicrophone`. */
+        @JvmStatic external fun nativeMicrophone(granted: Boolean)
 
         /** Window areas under system bars and cut-outs, and the keyboard height (px). */
         @JvmStatic external fun nativeInsets(left: Int, top: Int, right: Int, bottom: Int, keyboard: Int)
