@@ -121,6 +121,19 @@ pub fn virtual_display_available(source: SourceKind) -> bool {
     }
 }
 
+/// Whether streaming a virtual monitor means waiting for it: Windows takes
+/// a while to attach a new one, during which an existing display can be
+/// shown.
+pub fn virtual_display_is_slow(source: SourceKind) -> bool {
+    #[cfg(windows)]
+    return source == SourceKind::Auto && !sudovda::in_use();
+    #[cfg(not(windows))]
+    {
+        let _ = source;
+        false
+    }
+}
+
 /// Have the host's own displays mirror the virtual monitor (macOS), so the
 /// windows already open are on it. Elsewhere the virtual monitor extends
 /// the desktop.

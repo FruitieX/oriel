@@ -3,6 +3,11 @@
 //! one before comes back, and the display's own mode once nobody wants
 //! one. Only the mode in force is set again when Windows drops it.
 
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
+
 use anyhow::Result;
 use parking_lot::Mutex;
 
@@ -71,6 +76,39 @@ pub fn claim(source: SourceKind, display: Option<u32>, size: (u32, u32)) -> Resu
         display,
         size: set,
     })
+}
+
+/// How long a display keeps a mode after its session: a client that comes
+/// back soon does not wait for the display to change again.
+const KEEP: Duration = Duration::from_secs(60);
+
+type Kept = Mutex<Option<ModeClaim>>;
+
+/// Claims whose sessions ended. Their tasks own them, so that the modes are
+/// restored when the runtime (and the host with it) stops.
+static KEPT: Mutex<Vec<Weak<Kept>>> = Mutex::new(Vec::new());
+
+/// Hold on to an ended session's claim for a while.
+pub fn keep(claim: ModeClaim) {
+    let claim = Arc::new(Kept::new(Some(claim)));
+    let mut kept = KEPT.lock();
+    kept.retain(|k| k.strong_count() > 0);
+    kept.push(Arc::downgrade(&claim));
+    drop(kept);
+    tokio::spawn(async move {
+        tokio::time::sleep(KEEP).await;
+        // Changing the mode blocks.
+        let _ = tokio::task::spawn_blocking(move || claim.lock().take()).await;
+    });
+}
+
+/// Give up the claims of ended sessions: a new one has made its own, or
+/// wants the display as it is.
+pub fn release_kept() {
+    let kept = std::mem::take(&mut *KEPT.lock());
+    for claim in kept.iter().filter_map(Weak::upgrade) {
+        claim.lock().take();
+    }
 }
 
 impl ModeClaim {

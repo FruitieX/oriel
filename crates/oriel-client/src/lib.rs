@@ -40,6 +40,7 @@ pub mod session;
 pub mod settings_ui;
 mod stats;
 pub mod theme;
+pub mod timeline;
 mod touch;
 #[cfg(windows)]
 mod tray;

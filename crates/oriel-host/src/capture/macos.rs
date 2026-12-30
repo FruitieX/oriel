@@ -479,6 +479,14 @@ pub fn set_mode(index: Option<u32>, size: (u32, u32)) -> Result<super::ModeGuard
     let modes = mac::modes(display);
     let sizes: Vec<_> = modes.iter().map(|m| mac::pixels(m)).collect();
     let size = super::closest_mode(&sizes, size).context("the display has no other modes")?;
+    // Leave a display that has this size already alone.
+    if mac::pixels(&current) == size {
+        return Ok(Box::new(Mode {
+            display,
+            mode: current,
+            keep: false.into(),
+        }));
+    }
     let density =
         |m: &CGDisplayMode| mac::pixels(m).0 as f64 / CGDisplayMode::width(Some(m)).max(1) as f64;
     // Of the modes with this many pixels, the one that draws things at the

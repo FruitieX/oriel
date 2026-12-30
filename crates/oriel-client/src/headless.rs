@@ -23,7 +23,14 @@ pub async fn run(
     duration: Duration,
 ) -> Result<()> {
     let input_only = settings.input_only;
-    let connected = connection::connect(paths, target).await?;
+    let connected = connection::connect(
+        paths,
+        target,
+        Some(settings.clone()),
+        crate::timeline::Timeline::start(),
+    )
+    .await?;
+    let timeline = connected.timeline;
     println!(
         "connected to {} ({} displays)",
         connected.host_name,
@@ -42,6 +49,8 @@ pub async fn run(
         connected.ctl,
         session::SessionOptions {
             settings,
+            started: connected.started,
+            interop: Default::default(),
             hardware_decode: hardware,
             playback_device: None,
             gamepads: false,
@@ -110,6 +119,20 @@ pub async fn run(
             Some(UiEvent::FrameReady) => {
                 if let Some(ready) = s.frames.take(Instant::now()) {
                     frames += 1;
+                    timeline.mark_at("received", ready.received);
+                    timeline.mark_at("decoded", ready.decoded);
+                    if let Some(took) = timeline.finish() {
+                        println!("first picture after {} ms", took.as_millis());
+                        // ORIEL_HEADLESS_MAX_START_MS: fail when it took
+                        // longer (scripts/test-connect.sh).
+                        if let Some(max) = std::env::var("ORIEL_HEADLESS_MAX_START_MS")
+                            .ok()
+                            .and_then(|v| v.parse::<u128>().ok())
+                            && took.as_millis() > max
+                        {
+                            bail!("the first picture took longer than {max} ms");
+                        }
+                    }
                     let now = Instant::now();
                     if let Some(prev) = last_shown.replace(now) {
                         gaps.push(now.duration_since(prev).as_micros() as u64);
@@ -136,7 +159,10 @@ pub async fn run(
                     }
                 }
             }
-            Some(UiEvent::Host(HostMsg::SurfaceStarted(info))) => println!("surface: {info:?}"),
+            Some(UiEvent::Host(HostMsg::SurfaceStarted(info))) => {
+                timeline.mark("surface");
+                println!("surface: {info:?}");
+            }
             Some(UiEvent::Host(HostMsg::Notice { text })) => println!("host: {text}"),
             Some(UiEvent::Host(HostMsg::Health(h))) => println!(
                 "host: sent {} of {} fps, target {:.1} Mbit/s, loss {:.1}%{}",

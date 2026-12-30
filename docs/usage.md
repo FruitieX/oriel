@@ -18,7 +18,9 @@ app in more detail.
 - The host's display can switch to a resolution for the session: one it
   lists, or this computer's screen scaled 10–100 % (the closest mode the
   display supports, preferring the same shape). Windows hosts set it again
-  when a monitor that slept comes back in its own mode.
+  when a monitor that slept comes back in its own mode. The picture starts
+  at the display's own size and switches right after; the display changes
+  back a minute after you disconnect.
 - System audio (Opus) from the host output you pick in the menu, played on
   the local output chosen in Settings.
 - Clipboard sync of text and images (images as PNG, up to 24 MB).

@@ -52,6 +52,31 @@ Streams:
 - **Datagrams**: cursor positions and audio host→client, `FrameAck`
   client→host.
 
+### Time to the first picture
+
+Nothing on the way to the first picture waits for something it does not
+need:
+
+- The client dials every address it knows at once, without waiting for the
+  hub (see [hub.md](hub.md)). Once the host has proven its identity it gets
+  `Hello` and `StartStream` together, before its `Welcome`.
+- The viewer's window and renderer are made, hidden, while the connection
+  opens (`app::Prepared`); sound devices open on their own thread.
+- The host answers from an inventory of its displays, codecs and sound
+  devices (`InventoryCache`), looked up again when a known client gets in
+  touch. An open start window does so every 15 s.
+- The host streams the display as it is first. Once the first frame is sent
+  (or after one second) the session "settles": it sets the display mode the
+  client asked for, switches to the virtual display (Windows, unless one is
+  in use already) and starts the sound. The client therefore sees one change
+  of size shortly after connecting.
+- A display keeps its mode for a minute after the session (`modes::keep`),
+  unless the host ended it, so a client that comes back soon sees no change.
+
+The client logs one line per connection ("first picture after … ms") with
+when each step was reached, in ms since the click (`timeline.rs`).
+`scripts/test-connect.sh` measures it without a window.
+
 ## Pacing
 
 The client requests up to 2 MiB of UDP receive space for bursts of video

@@ -206,8 +206,13 @@ pub fn run(
         hosts: Vec::new(),
         reach: Default::default(),
         probe: None,
+        found: Default::default(),
         next_probe: Instant::now(),
+        wake: Arc::new(|| {}),
+        connect_to: None,
         connecting: None,
+        viewer: options.viewer.clone(),
+        next_viewer: None,
         pairing: None,
         pair_dialog: None,
         settings: None,
@@ -222,7 +227,8 @@ pub fn run(
         let _ = proxy.lock().unwrap().send_event(UiEvent::Refresh);
     });
     launcher.hub.set_wake(wake.clone());
-    launcher.update.set_wake(wake);
+    launcher.update.set_wake(wake.clone());
+    launcher.wake = wake;
     launcher.reload_hosts();
     // Debugging aid for screenshots.
     match std::env::var("ORIEL_DEBUG_DIALOG").as_deref() {
@@ -252,17 +258,15 @@ pub fn run(
         launcher.status = format!("Cannot share this computer: {e:#}");
     }
     if let Some(target) = &options.connect {
-        launcher.connect(target.clone());
+        launcher.connect_to = Some(target.clone());
     }
     let mut first_viewer = true;
-    // Options for the next connection to their host, from a viewer that
-    // reconnects.
-    let mut next_viewer: Option<ViewerOptions> = None;
 
     loop {
         launcher.result = None;
         event_loop.run_app_on_demand(&mut launcher)?;
-        let Some(LauncherResult::Connected(connected, target, screen)) = launcher.result.take()
+        let Some(LauncherResult::Connected(connected, viewer_options, prepared)) =
+            launcher.result.take()
         else {
             if launcher.quit || !launcher.has_tray {
                 break;
@@ -270,29 +274,14 @@ pub fn run(
             continue;
         };
         launcher.window_wanted = true;
-        let next = next_viewer.take().filter(|o| o.target == target);
-        let viewer_options = match (next, &options.viewer) {
-            (Some(o), _) => o,
-            (None, viewer) => match viewer {
-                Some(v) => ViewerOptions {
-                    target: target.clone(),
-                    ..v.clone()
-                },
-                None => ViewerOptions::from_config(
-                    &target,
-                    launcher.config.clone(),
-                    Some(launcher.paths.clone()),
-                ),
-            },
-        };
-        let mut viewer_options = viewer_options;
-        viewer_options.fit_screen(screen);
+        let target = viewer_options.target.clone();
         let exit = app::run(
             &mut event_loop,
             &launcher.rt,
             &launcher.paths,
             connected,
-            viewer_options,
+            *viewer_options,
+            prepared,
         )?;
         tracing::info!(?exit, "viewer ended");
         // The session saves the settings changed in its menu.
@@ -310,9 +299,9 @@ pub fn run(
                 launcher.status.clear();
             }
             ViewerExit::Reconnect(o) => {
-                next_viewer = Some(*o);
+                launcher.next_viewer = Some(*o);
                 launcher.status.clear();
-                launcher.connect(target);
+                launcher.connect_to = Some(target);
             }
             ViewerExit::Lost { reason } => {
                 launcher.status = format!("Disconnected from {target}: {reason}");
@@ -331,14 +320,28 @@ pub fn run(
 }
 
 enum LauncherResult {
-    /// With the size of the screen the viewer is likely to open on.
-    Connected(Connected, String, Option<(u32, u32)>),
+    /// With the viewer's options, and its window if that is ready.
+    Connected(Connected, Box<ViewerOptions>, Option<app::Prepared>),
+}
+
+/// A connection being opened.
+struct Connecting {
+    options: Box<ViewerOptions>,
+    pending: Pending<Connected>,
+    /// The viewer's window, made meanwhile (see [`app::Prepared`]).
+    prepared: Option<app::Prepared>,
+    /// Making it was tried.
+    prepare_tried: bool,
+    timeline: crate::timeline::Timeline,
 }
 
 const DIM_SCREEN: egui::Color32 = egui::Color32::from_rgb(0x3a, 0x3f, 0x50);
 /// The monitor glyph's bezel and stand, lighter than the tile behind them.
 const BEZEL: egui::Color32 = egui::Color32::from_rgb(0x48, 0x51, 0x6e);
 const BEZEL_HOVER: egui::Color32 = egui::Color32::from_rgb(0x5c, 0x68, 0x8c);
+
+/// `oriel connect` opens the start window when connecting takes longer.
+const SHOW_CONNECTING_AFTER: Duration = Duration::from_millis(700);
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -389,10 +392,20 @@ struct Launcher {
     hosts: Vec<oriel_net::TrustedPeer>,
     /// Whether each host (by name) answered the last check.
     reach: std::collections::HashMap<String, connection::Reach>,
-    /// A running check of all hosts, and the names it covers.
-    probe: Option<(Vec<String>, Pending<Vec<connection::Reach>>)>,
+    /// A running check of all hosts, and what it found since last looked.
+    probe: Option<Pending<()>>,
+    found: Arc<Mutex<Vec<(String, connection::Reach)>>>,
     next_probe: Instant,
-    connecting: Option<(String, Pending<Connected>)>,
+    /// Wakes the UI when background work has news.
+    wake: crate::hub::Wake,
+    /// Connect to this host next (see `start_connecting`).
+    connect_to: Option<String>,
+    connecting: Option<Connecting>,
+    /// Use these settings for every connection instead of the saved ones.
+    viewer: Option<ViewerOptions>,
+    /// Options for the next connection to their host, from a viewer that
+    /// reconnects.
+    next_viewer: Option<ViewerOptions>,
     pairing: Option<Pending<String>>,
     pair_dialog: Option<PairDialog>,
     /// The open settings dialog.
@@ -464,57 +477,134 @@ impl Launcher {
     }
 
     fn reload_hosts(&mut self) {
-        self.hosts = TrustStore::load(&self.paths.known_hosts())
+        let hosts = TrustStore::load(&self.paths.known_hosts())
             .map(|s| s.peers)
             .unwrap_or_default();
-        self.next_probe = Instant::now();
+        if hosts != self.hosts {
+            self.hosts = hosts;
+            self.next_probe = Instant::now();
+        }
+    }
+
+    /// Whether `host` can be reached: by the last check, or through the hub.
+    /// The hub knows at once, a check of a host that is off takes seconds.
+    fn reach(&self, host: &oriel_net::TrustedPeer) -> Option<Reach> {
+        match self.reach.get(&host.name).copied() {
+            None | Some(Reach::Offline) if self.hub.online(&host.fingerprint) == Some(true) => {
+                Some(Reach::Online)
+            }
+            checked => checked,
+        }
     }
 
     /// Check which hosts are up, every [`PROBE_INTERVAL`] while the window
     /// is open.
     fn poll_probe(&mut self) {
-        if let Some((names, pending)) = &self.probe {
-            let Some(result) = pending.lock().take() else {
-                return;
-            };
-            if let Ok(results) = result {
-                self.reach = names.iter().cloned().zip(results).collect();
-            }
-            self.probe = None;
-            self.next_probe = Instant::now() + PROBE_INTERVAL;
+        let found = std::mem::take(&mut *self.found.lock());
+        if !found.is_empty() {
+            self.reach.extend(found);
             if let Some((window, ..)) = &self.gfx {
                 window.request_redraw();
             }
         }
+        if let Some(pending) = &self.probe {
+            if pending.lock().take().is_none() {
+                return;
+            }
+            self.probe = None;
+            self.next_probe = Instant::now() + PROBE_INTERVAL;
+        }
         if self.gfx.is_none()
             || self.hosts.is_empty()
+            || self.connect_to.is_some()
             || self.connecting.is_some()
             || Instant::now() < self.next_probe
         {
             return;
         }
         let hosts = self.hosts.clone();
-        let pending: Pending<Vec<connection::Reach>> = Default::default();
+        let pending: Pending<()> = Default::default();
+        let (found, wake) = (self.found.clone(), self.wake.clone());
         let out = pending.clone();
         let paths = self.paths.clone();
         self.rt.spawn(async move {
-            let result = connection::probe(&paths, &hosts).await;
+            let result = connection::probe(&paths, &hosts, move |name, reach| {
+                found.lock().push((name.to_string(), reach));
+                wake();
+            })
+            .await;
             *out.lock() = Some(result);
         });
-        self.probe = Some((self.hosts.iter().map(|h| h.name.clone()).collect(), pending));
+        self.probe = Some(pending);
     }
 
-    fn connect(&mut self, target: String) {
+    /// Connect to `connect_to`. `early` is before there is a window, which
+    /// may be too soon to know the screen's size.
+    fn start_connecting(&mut self, event_loop: &ActiveEventLoop, early: bool) {
+        if self.connect_to.is_none() {
+            return;
+        }
+        // The viewer opens where the start window is, as a rule.
+        let monitor = self.gfx.as_ref().and_then(|(w, ..)| w.current_monitor());
+        let screen = app::screen_size(monitor, event_loop);
+        if early && screen.is_none() {
+            return;
+        }
+        let Some(target) = self.connect_to.take() else {
+            return;
+        };
+        let timeline = crate::timeline::Timeline::start();
+        let next = self.next_viewer.take().filter(|o| o.target == target);
+        let mut options = match (next, &self.viewer) {
+            (Some(o), _) => o,
+            (None, Some(v)) => ViewerOptions {
+                target: target.clone(),
+                ..v.clone()
+            },
+            (None, None) => {
+                ViewerOptions::from_config(&target, self.config.clone(), Some(self.paths.clone()))
+            }
+        };
+        options.fit_screen(screen);
         let pending: Pending<Connected> = Default::default();
-        let out = pending.clone();
-        let paths = self.paths.clone();
-        let t = target.clone();
+        let (out, wake) = (pending.clone(), self.wake.clone());
+        let (paths, settings) = (self.paths.clone(), options.settings.clone());
+        let (t, times) = (target.clone(), timeline.clone());
         self.rt.spawn(async move {
-            let result = connection::connect(&paths, &t).await;
+            let result = connection::connect(&paths, &t, Some(settings), times).await;
             *out.lock() = Some(result);
+            wake();
         });
         self.status = format!("Connecting to {target}…");
-        self.connecting = Some((target, pending));
+        self.connecting = Some(Connecting {
+            options: Box::new(options),
+            pending,
+            prepared: None,
+            // Android has one window, which this one uses until then.
+            prepare_tried: cfg!(target_os = "android"),
+            timeline,
+        });
+        if let Some((window, ..)) = &self.gfx {
+            window.request_redraw();
+        }
+    }
+
+    /// Make the viewer's window while the connection opens.
+    fn prepare_viewer(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(c) = &mut self.connecting else {
+            return;
+        };
+        if std::mem::replace(&mut c.prepare_tried, true) {
+            return;
+        }
+        match app::Prepared::new(event_loop, &c.options) {
+            Ok(p) => {
+                c.prepared = Some(p);
+                c.timeline.mark("window");
+            }
+            // The viewer tries again, and reports it.
+            Err(e) => tracing::debug!("cannot prepare the viewer: {e:#}"),
+        }
     }
 
     fn save_config(&mut self) {
@@ -534,7 +624,7 @@ impl Launcher {
                 self.update.apply(a, &rt);
             }
             Action::Connect(target) => {
-                self.connect(target);
+                self.connect_to = Some(target);
             }
             Action::Forget(name) => {
                 let mut store = TrustStore::load(&self.paths.known_hosts()).unwrap_or_default();
@@ -773,25 +863,26 @@ impl Launcher {
 
     /// Collect finished background work.
     fn poll(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some((target, pending)) = &self.connecting {
-            let done = pending.lock().take();
-            if let Some(result) = done {
-                let target = target.clone();
-                self.connecting = None;
+        if let Some(c) = &self.connecting {
+            let done = c.pending.lock().take();
+            if let Some(result) = done
+                && let Some(c) = self.connecting.take()
+            {
+                let target = &c.options.target;
                 match result {
                     Ok(connected) => {
                         self.status.clear();
-                        // The viewer opens where the start window is, as
-                        // a rule.
-                        let monitor = self.gfx.as_ref().and_then(|(w, ..)| w.current_monitor());
-                        let screen = app::screen_size(monitor, event_loop);
-                        self.result = Some(LauncherResult::Connected(connected, target, screen));
+                        self.result =
+                            Some(LauncherResult::Connected(connected, c.options, c.prepared));
                         event_loop.exit();
                         return;
                     }
                     Err(e) => {
                         self.status = format!("Cannot connect to {target}: {e:#}");
                         self.next_probe = Instant::now();
+                        if self.gfx.is_none() && self.window_wanted {
+                            self.create_window(event_loop);
+                        }
                     }
                 }
             }
@@ -958,8 +1049,11 @@ impl Launcher {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(14.0, 14.0);
             for h in &self.hosts {
-                let connecting = self.connecting.as_ref().is_some_and(|(t, _)| *t == h.name);
-                let reach = self.reach.get(&h.name).copied();
+                let connecting = self
+                    .connecting
+                    .as_ref()
+                    .is_some_and(|c| c.options.target == h.name);
+                let reach = self.reach(h);
                 // Unreachable hosts are dimmed but can still be tried.
                 let dim = matches!(reach, Some(Reach::Offline)) && !connecting;
                 let (rect, response) = ui.allocate_exact_size(tile, egui::Sense::click());
@@ -1352,7 +1446,10 @@ impl Launcher {
 
 impl ApplicationHandler<UiEvent> for Launcher {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gfx.is_none() && self.window_wanted {
+        // `oriel connect` needs only the viewer's window, unless connecting
+        // takes long or fails (see `about_to_wait`).
+        let only_viewer = self.connecting.is_some() && !cfg!(target_os = "android");
+        if self.gfx.is_none() && self.window_wanted && !only_viewer {
             self.create_window(event_loop);
         }
     }
@@ -1504,6 +1601,10 @@ impl ApplicationHandler<UiEvent> for Launcher {
         if matches!(cause, StartCause::Init) && crate::android::app().native_window().is_some() {
             self.resumed(event_loop);
         }
+        // `oriel connect`: before opening the start window, if possible.
+        if matches!(cause, StartCause::Init) {
+            self.start_connecting(event_loop, true);
+        }
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.poll(event_loop);
             if let Some((window, ..)) = &self.gfx {
@@ -1535,6 +1636,20 @@ impl ApplicationHandler<UiEvent> for Launcher {
             }
         }
         self.poll(event_loop);
+        if self.result.is_some() {
+            return;
+        }
+        self.start_connecting(event_loop, false);
+        self.prepare_viewer(event_loop);
+        if self.gfx.is_none()
+            && self.window_wanted
+            && !cfg!(target_os = "android")
+            && self.connecting.as_ref().is_some_and(|c| {
+                c.timeline.elapsed() > SHOW_CONNECTING_AFTER && c.pending.lock().is_none()
+            })
+        {
+            self.create_window(event_loop);
+        }
         #[cfg(windows)]
         self.poll_tray(event_loop);
         if self

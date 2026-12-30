@@ -225,6 +225,11 @@ pub fn available() -> bool {
     driver().is_ok()
 }
 
+/// A session streams the virtual monitor already.
+pub fn in_use() -> bool {
+    STATE.lock().monitor().is_some()
+}
+
 /// A virtual monitor; removed when dropped.
 pub struct VirtualMonitor {
     driver: Arc<Driver>,

@@ -67,6 +67,8 @@ pub struct HubState {
     shared: Arc<Mutex<Shared>>,
     cancel: Arc<AtomicBool>,
     synced: Option<Instant>,
+    /// When the hub last sent the device list in `view`.
+    fetched: Option<Instant>,
     wake: Wake,
 }
 
@@ -94,6 +96,7 @@ impl HubState {
             shared: Default::default(),
             cancel: Default::default(),
             synced: None,
+            fetched: None,
             wake: Arc::new(|| {}),
         }
     }
@@ -104,6 +107,20 @@ impl HubState {
 
     pub fn logged_in(&self) -> bool {
         self.view.user.is_some()
+    }
+
+    /// Whether the hub heard from this device lately. `None` when it does
+    /// not know the device, or has not been asked lately itself: the list
+    /// kept on disk says nothing about now.
+    pub fn online(&self, fingerprint: &oriel_net::Fingerprint) -> Option<bool> {
+        if self.fetched.is_none_or(|t| t.elapsed() > SYNC_EVERY * 3) {
+            return None;
+        }
+        self.view
+            .devices
+            .iter()
+            .find(|d| hub::fingerprint(&d.fingerprint).as_ref() == Some(fingerprint))
+            .map(|d| d.online && d.host.is_some())
     }
 
     /// Take what the background work found. Returns whether the known
@@ -124,6 +141,7 @@ impl HubState {
         }
         if let Some(d) = s.devices.take() {
             self.view.devices = d;
+            self.fetched = Some(Instant::now());
         }
         let changed = std::mem::take(&mut s.hosts_changed);
         drop(s);
