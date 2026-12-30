@@ -76,6 +76,9 @@ pub struct ClientConfig {
     pub autostart: bool,
     /// When started at login, stay in the tray (Windows) or minimized.
     pub start_hidden: bool,
+    /// Look for newer builds now and then (the Windows app, see
+    /// `crate::update`).
+    pub check_updates: bool,
     /// Local output for remote sound (an `oriel_audio::OutputDevice` id);
     /// unset plays on the default device.
     pub playback_device: Option<String>,
@@ -435,6 +438,7 @@ impl Default for ClientConfig {
             share: false,
             autostart: false,
             start_hidden: true,
+            check_updates: true,
             playback_device: None,
             gamepads: true,
             menu_button: "full".into(),

@@ -727,7 +727,8 @@ impl Launcher {
         let Some(tray) = &self.tray else { return };
         for action in tray.poll() {
             match action {
-                TrayAction::Open => self.open_window(event_loop),
+                // The window offers the update.
+                TrayAction::Open | TrayAction::Update => self.open_window(event_loop),
                 TrayAction::Kick(id) => self.apply(Action::Kick(id)),
                 TrayAction::TogglePairing => {
                     let pairing = self
@@ -765,7 +766,7 @@ impl Launcher {
             self.tray_updated = Instant::now();
             let host = self.host.as_deref();
             if let Some(tray) = &mut self.tray {
-                tray.update(host);
+                tray.update(host, self.update.available());
             }
         }
     }
@@ -817,7 +818,7 @@ impl Launcher {
         if self.hub.poll(&rt) {
             self.reload_hosts();
         }
-        if self.update.poll(&rt) {
+        if self.update.poll(self.config.check_updates, &rt) {
             tracing::info!("the installer is running, quitting");
             self.quit = true;
             event_loop.exit();
@@ -845,6 +846,7 @@ impl Launcher {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     self.header(ui, &mut actions);
                     self.status_banner(ui);
+                    self.update_banner(ui, &mut actions);
                     ui.add_space(16.0);
                     section_title(ui, "Computers");
                     self.host_tiles(ui, &mut actions);
@@ -900,6 +902,31 @@ impl Launcher {
                     }
                     ui.add(egui::Label::new(&self.status).wrap());
                 });
+            });
+    }
+
+    /// A newer build, and how installing it goes.
+    fn update_banner(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        use crate::update::Status;
+        let Some(update) = self.update.view() else {
+            return;
+        };
+        if matches!(
+            update.status,
+            Status::Idle | Status::Checking | Status::UpToDate
+        ) {
+            return;
+        }
+        ui.add_space(12.0);
+        egui::Frame::new()
+            .fill(CARD)
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if let Some(a) = crate::settings_ui::update_status(ui, &update) {
+                    actions.push(Action::Update(a));
+                }
             });
     }
 

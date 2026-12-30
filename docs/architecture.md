@@ -318,7 +318,9 @@ toggles sharing and allows pairing. Sharing runs the host in-process
 Windows is this app started hidden with sharing on.
 
 An installed Windows app updates itself (`oriel-client/src/update.rs`,
-`oriel-net/src/release.rs`) when asked to in Settings → App: a release is
+`oriel-net/src/release.rs`) when the user agrees to: it checks at start and
+daily (`check_updates`) while the launcher's loop runs, so not during a
+viewer session, and failed automatic checks are only logged. A release is
 newer if its tag has a higher commit count than the build (`ORIEL_BUILD`).
 The installer runs elevated with `/S /RESTART`; it stops the service and
 the app, replaces them and opens the app again through Explorer, so that it

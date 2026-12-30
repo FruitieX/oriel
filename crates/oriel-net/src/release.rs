@@ -19,7 +19,7 @@ const INSTALLER_PREFIX: &str = "oriel-windows-x64-setup-";
 const MAX_SIZE: u64 = 500 * 1024 * 1024;
 
 /// A published build with a Windows installer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Release {
     /// The number of commits on `main`, counting up with every build.
     pub build: u64,

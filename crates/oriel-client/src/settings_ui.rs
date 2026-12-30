@@ -1059,7 +1059,18 @@ fn app_tab(
     ui.label(egui::RichText::new("About").strong());
     ui.add_space(4.0);
     if let Some(update) = update {
-        update_section(ui, rows, update);
+        if let Some(a) = update_status(ui, update) {
+            rows.outcome.actions.push(LiveAction::Update(a));
+        }
+        let auto = ui
+            .checkbox(
+                &mut rows.config.check_updates,
+                "Check for updates automatically",
+            )
+            .on_hover_text("Asks GitHub once a day. Nothing is installed until you say so.");
+        if auto.changed() {
+            rows.outcome.changed = true;
+        }
         ui.add_space(6.0);
     }
     grid(ui, "about", |ui| {
@@ -1072,10 +1083,14 @@ fn app_tab(
     });
 }
 
-/// Looking for a newer build and installing it.
-fn update_section(ui: &mut Ui, rows: &mut Rows, update: &crate::update::UpdateView) {
+/// Looking for a newer build and installing it; also on the start window.
+pub fn update_status(
+    ui: &mut Ui,
+    update: &crate::update::UpdateView,
+) -> Option<crate::update::UpdateAction> {
     use crate::update::{Status, UpdateAction};
-    let mut act = |a: UpdateAction| rows.outcome.actions.push(LiveAction::Update(a));
+    let mut action = None;
+    let mut act = |a: UpdateAction| action = Some(a);
     let busy = |ui: &mut Ui, text: &str| {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -1122,6 +1137,7 @@ fn update_section(ui: &mut Ui, rows: &mut Rows, update: &crate::update::UpdateVi
             }
         }
     }
+    action
 }
 
 /// Narrower than this, rows stack: label above control.
