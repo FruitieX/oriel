@@ -157,14 +157,47 @@ pub struct HostPrefs {
     /// Have the host's own displays mirror the extra display (macOS hosts),
     /// so its open windows are on it.
     pub mirror_display: Option<bool>,
-    /// For the "client" resolution: 0.1–1.
+    /// For the "client" resolution: 0.1–1, on screens without their own
+    /// in `resolution_scales`.
     pub resolution_scale: Option<f32>,
+    /// The scale chosen on each of this computer's screens, by
+    /// [`Screen::id`]: a laptop's own screen and a desk's differ.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub resolution_scales: std::collections::BTreeMap<String, f32>,
     /// Send only input (keyboard, mouse, controllers): no picture or
     /// sound, for a computer whose own screen is in view.
     pub input_only: Option<bool>,
     /// Not a setting: the host's operating system as it last said
     /// (`HostMsg::Platform`), so settings for others can be hidden.
     pub platform: Option<String>,
+}
+
+impl HostPrefs {
+    /// The scale of "This screen" on `screen` (a [`Screen::id`]).
+    pub fn scale_on(&self, screen: Option<&str>) -> f32 {
+        let scale = screen
+            .and_then(|s| self.resolution_scales.get(s).copied())
+            .or(self.resolution_scale)
+            .unwrap_or(1.0);
+        scale.clamp(*RESOLUTION_SCALE.start(), *RESOLUTION_SCALE.end())
+    }
+
+    /// Remember the scale for `screen` alone.
+    pub fn set_scale_on(&mut self, screen: Option<&str>, scale: f32) {
+        match screen {
+            Some(s) => {
+                self.resolution_scales.insert(s.to_string(), scale);
+            }
+            None => self.resolution_scale = Some(scale),
+        }
+    }
+
+    fn resolution_on(&self, screen: Option<&str>) -> Resolution {
+        if self.input_only.unwrap_or(false) {
+            return Resolution::Host;
+        }
+        Resolution::parse(self.resolution.as_deref(), self.scale_on(screen))
+    }
 }
 
 /// The settings in force for one host: its overrides over the defaults.
@@ -203,6 +236,8 @@ pub struct Effective {
     pub show_stats: bool,
     pub menu_button: String,
     pub warnings: String,
+    /// The scale is that of an unknown screen: see
+    /// [`ClientConfig::resolution`] for a given one.
     pub resolution: Resolution,
     pub audio_device: Option<String>,
     pub virtual_display: Option<oriel_proto::VirtualMode>,
@@ -353,6 +388,37 @@ pub fn codec_choice(key: &str) -> (Vec<Codec>, bool) {
     }
 }
 
+/// One of this computer's screens.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screen {
+    /// Names the screen in the config.
+    pub id: String,
+    /// In physical pixels.
+    pub size: (u32, u32),
+}
+
+impl Screen {
+    pub fn new(name: Option<String>, size: (u32, u32)) -> Self {
+        let name = name.unwrap_or_else(|| "screen".into());
+        // macOS names the monitor's model, and Android has one screen
+        // (whose size is the window's). Elsewhere the name is only the
+        // output's, which another monitor can be plugged into: the size
+        // tells most apart, whichever way they are turned.
+        let id = if cfg!(any(target_os = "macos", target_os = "android")) {
+            name
+        } else {
+            format!("{name} {}x{}", size.0.max(size.1), size.0.min(size.1))
+        };
+        Self { id, size }
+    }
+}
+
+impl From<winit::monitor::MonitorHandle> for Screen {
+    fn from(m: winit::monitor::MonitorHandle) -> Self {
+        Self::new(m.name(), m.size().into())
+    }
+}
+
 /// The resolution to ask the host's display for.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Resolution {
@@ -366,13 +432,10 @@ pub enum Resolution {
 pub const RESOLUTION_SCALE: std::ops::RangeInclusive<f32> = 0.1..=1.0;
 
 impl Resolution {
-    pub fn parse(s: Option<&str>, scale: Option<f32>) -> Self {
+    /// `scale` is for the "client" resolution.
+    pub fn parse(s: Option<&str>, scale: f32) -> Self {
         match s {
-            Some("client") => Self::Client(
-                scale
-                    .unwrap_or(1.0)
-                    .clamp(*RESOLUTION_SCALE.start(), *RESOLUTION_SCALE.end()),
-            ),
+            Some("client") => Self::Client(scale),
             Some(s) => parse_resolution(s).map_or(Self::Host, |(w, h)| Self::Fixed(w, h)),
             None => Self::Host,
         }
@@ -524,11 +587,7 @@ impl ClientConfig {
                 .clone()
                 .unwrap_or_else(|| self.menu_button.clone()),
             warnings: h.warnings.clone().unwrap_or_else(|| self.warnings.clone()),
-            resolution: if input_only {
-                Resolution::Host
-            } else {
-                Resolution::parse(h.resolution.as_deref(), h.resolution_scale)
-            },
+            resolution: h.resolution_on(None),
             audio_device: h.audio_device.clone().filter(|d| !d.is_empty()),
             virtual_display: h
                 .virtual_display
@@ -538,6 +597,14 @@ impl ClientConfig {
             mirror_display: h.mirror_display.unwrap_or(false) && !input_only,
             input_only,
         }
+    }
+
+    /// The resolution to ask `host` for while its picture is on `screen`
+    /// (a [`Screen::id`]).
+    pub fn resolution(&self, host: &str, screen: Option<&str>) -> Resolution {
+        self.hosts
+            .get(host)
+            .map_or(Resolution::Host, |h| h.resolution_on(screen))
     }
 
     /// The overrides for `host`, created if needed.
@@ -701,6 +768,40 @@ mod tests {
         );
         let c: ClientConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
         assert_eq!(c.effective(Some("pc")).max_fps, 144);
+    }
+
+    #[test]
+    fn each_screen_keeps_its_scale() {
+        let on = |c: &ClientConfig, s| c.resolution("pc", s);
+        let (laptop, desk) = (Some("laptop"), Some("desk"));
+        let mut c = ClientConfig::default();
+        assert_eq!(on(&c, laptop), Resolution::Host);
+        let h = c.host_mut("pc");
+        h.resolution = Some("client".into());
+        h.set_scale_on(laptop, 0.5);
+        assert_eq!(on(&c, laptop), Resolution::Client(0.5));
+        assert_eq!(on(&c, desk), Resolution::Client(1.0));
+        // A scale saved for all screens holds where none was chosen.
+        let h = c.host_mut("pc");
+        h.resolution_scale = Some(0.75);
+        h.max_fps = Some(60);
+        let mut c: ClientConfig = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(on(&c, laptop), Resolution::Client(0.5));
+        assert_eq!(on(&c, desk), Resolution::Client(0.75));
+        assert_eq!(on(&c, None), Resolution::Client(0.75));
+        // Choosing one leaves the other screens alone.
+        c.host_mut("pc").set_scale_on(desk, 1.0);
+        assert_eq!(on(&c, laptop), Resolution::Client(0.5));
+        assert_eq!(on(&c, desk), Resolution::Client(1.0));
+        assert_eq!(on(&c, Some("other")), Resolution::Client(0.75));
+        c.host_mut("pc").input_only = Some(true);
+        assert_eq!(on(&c, laptop), Resolution::Host);
+    }
+
+    #[test]
+    fn a_turned_screen_is_the_same_screen() {
+        let screen = |w, h| Screen::new(Some("DP-1".into()), (w, h));
+        assert_eq!(screen(2560, 1440).id, screen(1440, 2560).id);
     }
 
     #[test]

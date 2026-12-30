@@ -26,7 +26,7 @@ use winit::{
 };
 
 use crate::{
-    config::{ClientConfig, Effective, Resolution},
+    config::{ClientConfig, Effective, Resolution, Screen},
     connection,
     keymap::{Bindings, Command},
     reconnect::Reconnect,
@@ -91,16 +91,18 @@ impl ViewerOptions {
         }
     }
 
-    /// With "This screen", ask for `screen`'s size (physical pixels) from
-    /// the start, for the extra display too: the window is not there yet to
-    /// say. A Windows host would otherwise add its extra display at the
-    /// saved size, then remove it and add it again at this one.
-    pub fn fit_screen(&mut self, screen: Option<(u32, u32)>) {
-        let resolution = self.config.effective(Some(&self.target)).resolution;
+    /// With "This screen", ask for `screen`'s size (scaled) from the start,
+    /// for the extra display too: the window is not there yet to say. A
+    /// Windows host would otherwise add its extra display at the saved
+    /// size, then remove it and add it again at this one.
+    pub fn fit_screen(&mut self, screen: Option<&Screen>) {
+        let resolution = self
+            .config
+            .resolution(&self.target, screen.map(|s| s.id.as_str()));
         if !matches!(resolution, Resolution::Client(_)) {
             return;
         }
-        let Some((width, height)) = resolution.size(screen) else {
+        let Some((width, height)) = resolution.size(screen.map(|s| s.size)) else {
             return;
         };
         self.settings.resolution = Some((width, height));
@@ -111,21 +113,20 @@ impl ViewerOptions {
     }
 }
 
-/// The size of the screen a window on `monitor` (or else the primary or
-/// only one) shows on, in physical pixels.
-pub fn screen_size(
+/// The screen a window on `monitor` (or else the primary or only one)
+/// shows on.
+pub fn screen(
     monitor: Option<winit::monitor::MonitorHandle>,
     event_loop: &ActiveEventLoop,
-) -> Option<(u32, u32)> {
-    let monitor = monitor
+) -> Option<Screen> {
+    monitor
         .or_else(|| event_loop.primary_monitor())
         .or_else(|| {
             let mut all = event_loop.available_monitors();
             let first = all.next();
             all.next().is_none().then_some(first).flatten()
-        })?;
-    let size = monitor.size();
-    Some((size.width, size.height))
+        })
+        .map(Screen::from)
 }
 
 /// Why the viewer window went away.
@@ -548,11 +549,7 @@ impl Viewer {
             options.settings.auto_codec = self.options.settings.auto_codec;
         }
         options.screenshot = self.options.screenshot.clone();
-        options.fit_screen(
-            self.window()
-                .and_then(|w| w.current_monitor())
-                .map(|m| (m.size().width, m.size().height)),
-        );
+        options.fit_screen(self.screen().as_ref());
         options
     }
 
@@ -1572,7 +1569,11 @@ impl Viewer {
         }
     }
 
-    /// Switch to the next (`step` 1) or previous (-1) host display.
+    /// The screen this window is on.
+    fn screen(&self) -> Option<Screen> {
+        self.window()?.current_monitor().map(Screen::from)
+    }
+
     /// The mode of the monitor this window is on.
     fn monitor_mode(&self) -> Option<VirtualMode> {
         let monitor = self.window()?.current_monitor()?;
@@ -1586,6 +1587,7 @@ impl Viewer {
         })
     }
 
+    /// Switch to the next (`step` 1) or previous (-1) host display.
     fn cycle_display(&mut self, step: isize) {
         let n = self.displays.len();
         if n < 2 {
@@ -1703,14 +1705,14 @@ impl Viewer {
 
     /// Look for problems that explain a slow stream, once a second.
     /// Ask the host for the resolution the settings want, which for "this
-    /// computer's" follows the screen the window is on.
+    /// computer's" follows the screen the window is on (and its scale).
     fn update_resolution(&mut self) {
-        let screen = self
-            .window()
-            .and_then(|w| w.current_monitor())
-            .map(|m| (m.size().width, m.size().height));
-        let wanted = self.in_force.resolution.size(screen);
-        if matches!(self.in_force.resolution, Resolution::Client(_)) && screen.is_none() {
+        let screen = self.screen();
+        let resolution = self
+            .config
+            .resolution(&self.options.target, screen.as_ref().map(|s| s.id.as_str()));
+        let wanted = resolution.size(screen.as_ref().map(|s| s.size));
+        if matches!(resolution, Resolution::Client(_)) && screen.is_none() {
             return;
         }
         if wanted != self.sent_resolution {
@@ -2192,6 +2194,7 @@ impl Viewer {
             display,
             virtual_ok: self.virtual_ok,
             monitor_mode: self.monitor_mode(),
+            screen: self.screen().map(|s| s.id),
             modes: self
                 .displays
                 .iter()
@@ -3750,15 +3753,16 @@ mod tests {
     #[test]
     fn this_screen_sizes_the_extra_display_from_the_start() {
         use super::ViewerOptions;
-        use crate::config::ClientConfig;
+        use crate::config::{ClientConfig, Screen};
         use oriel_proto::VirtualMode;
         let mut config = ClientConfig::default();
         let h = config.host_mut("pc");
         h.virtual_display = Some("1920x1080@120".into());
         h.resolution = Some("client".into());
+        let screen = Screen::new(Some("DP-1".into()), (1920, 1200));
         let mut o = ViewerOptions::from_config("pc", config.clone(), None);
         assert_eq!(o.settings.resolution, None);
-        o.fit_screen(Some((1920, 1200)));
+        o.fit_screen(Some(&screen));
         assert_eq!(o.settings.resolution, Some((1920, 1200)));
         let mode = VirtualMode {
             width: 1920,
@@ -3766,6 +3770,14 @@ mod tests {
             refresh_hz: 120,
         };
         assert_eq!(o.settings.virtual_display, Some(mode));
+        // So does the scale chosen on that screen.
+        let mut scaled = config.clone();
+        scaled
+            .host_mut("pc")
+            .set_scale_on(Some(screen.id.as_str()), 0.5);
+        let mut o = ViewerOptions::from_config("pc", scaled, None);
+        o.fit_screen(Some(&screen));
+        assert_eq!(o.settings.resolution, Some((960, 600)));
         // Not knowing the screen leaves the saved size to the window.
         let mut o = ViewerOptions::from_config("pc", config.clone(), None);
         o.fit_screen(None);
@@ -3774,7 +3786,7 @@ mod tests {
         // A fixed size stays as it is.
         config.host_mut("pc").resolution = Some("1280x720".into());
         let mut o = ViewerOptions::from_config("pc", config, None);
-        o.fit_screen(Some((1920, 1200)));
+        o.fit_screen(Some(&screen));
         assert_eq!(o.settings.resolution, Some((1280, 720)));
         assert_eq!(o.settings.virtual_display.map(|m| m.height), Some(1080));
     }

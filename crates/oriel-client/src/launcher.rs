@@ -286,7 +286,7 @@ pub fn run(
             },
         };
         let mut viewer_options = viewer_options;
-        viewer_options.fit_screen(screen);
+        viewer_options.fit_screen(screen.as_ref());
         let exit = app::run(
             &mut event_loop,
             &launcher.rt,
@@ -332,7 +332,7 @@ pub fn run(
 
 enum LauncherResult {
     /// With the size of the screen the viewer is likely to open on.
-    Connected(Connected, String, Option<(u32, u32)>),
+    Connected(Connected, String, Option<crate::config::Screen>),
 }
 
 const DIM_SCREEN: egui::Color32 = egui::Color32::from_rgb(0x3a, 0x3f, 0x50);
@@ -784,7 +784,7 @@ impl Launcher {
                         // The viewer opens where the start window is, as
                         // a rule.
                         let monitor = self.gfx.as_ref().and_then(|(w, ..)| w.current_monitor());
-                        let screen = app::screen_size(monitor, event_loop);
+                        let screen = app::screen(monitor, event_loop);
                         self.result = Some(LauncherResult::Connected(connected, target, screen));
                         event_loop.exit();
                         return;
