@@ -69,6 +69,11 @@ Read [docs/architecture.md](docs/architecture.md) first.
   pushes to `main`. The runner's virtual GPU has no PyroWave, so that falls
   back to HEVC there, and the script does not cover the virtual display or
   display modes.
+- `scripts/test-macos-window.sh` (on a Mac, in `nix develop`, with the
+  Accessibility permission) checks that the viewer's window sends keyboard
+  and mouse input to the host, opened by `oriel connect` and by a click in the
+  start window. winit detaches every open window when an event loop ends, so
+  on macOS no window may outlive the loop it was made in.
 - Logs of the installed Mac app: `open --env ORIEL_LOG=info,oriel_host=debug
   /Applications/oriel.app --args --log-file /tmp/oriel.log`.
 - Windows is tested on the owner's Windows PC through the Samba

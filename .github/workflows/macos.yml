@@ -31,6 +31,8 @@ jobs:
       - run: nix develop --command cargo clippy --workspace --exclude oriel-hub --exclude oriel-android --all-targets -- -D warnings
       - run: nix develop --command cargo test --workspace --exclude oriel-hub --exclude oriel-android -- --nocapture --test-threads=1
       - run: nix develop --command cargo build --release -p oriel
+      - name: Use the viewer's window
+        run: nix develop --command scripts/test-macos-window.sh out/window
       - name: Share the screen
         run: nix develop --command scripts/test-macos-host.sh out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -40,3 +42,5 @@ jobs:
           path: |
             out/*.log
             out/*.png
+            out/window/*.log
+            out/window/*.png

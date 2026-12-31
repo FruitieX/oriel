@@ -580,8 +580,11 @@ impl Launcher {
             options: Box::new(options),
             pending,
             prepared: None,
-            // Android has one window, which this one uses until then.
-            prepare_tried: cfg!(target_os = "android"),
+            // Android has one window, which this one uses until then. On a Mac
+            // winit takes the delegate off every open window when an event
+            // loop ends, and this one ends before the viewer's starts: the
+            // viewer would not hear of focus and so send no input.
+            prepare_tried: cfg!(any(target_os = "android", target_os = "macos")),
             timeline,
         });
         if let Some((window, ..)) = &self.gfx {
