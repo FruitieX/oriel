@@ -41,7 +41,6 @@ pub struct Config {
     pub rate_sensitivity: oriel_proto::RateSensitivity,
 }
 
-#[derive(Debug, Clone)]
 pub enum Cmd {
     Keyframe,
     /// Capture this target instead (display switch, virtual monitor).
@@ -68,7 +67,6 @@ pub enum Event {
     CursorShape(CursorShape),
     CursorState(CursorState),
     CursorPos {
-        surface: SurfaceId,
         x: i32,
         y: i32,
     },
@@ -77,7 +75,7 @@ pub enum Event {
     /// or switched to another input): the session may use a virtual one.
     NoPicture,
     /// The last second's frames (loss is the session's to add).
-    Health(SurfaceId, oriel_proto::HostHealth),
+    Health(oriel_proto::HostHealth),
     Clipboard(oriel_clipboard::Content),
     /// A game set a virtual gamepad's motors.
     Rumble {
@@ -85,9 +83,8 @@ pub enum Event {
         strong: u16,
         weak: u16,
     },
-    /// The pipeline gave up; the session should end (or do without an added
-    /// surface).
-    Failed(SurfaceId, String),
+    /// The pipeline gave up; the session should end.
+    Failed(String),
 }
 
 /// State shared with the session.
@@ -117,11 +114,6 @@ pub struct Shared {
     /// ones to be decoded.
     blocked_since_us: AtomicU64,
     pub geometry: Mutex<Geometry>,
-    /// Video handed to QUIC so far, bytes.
-    pub sent_bytes: AtomicU64,
-    /// This surface's part of the session's video lately, per mille. What
-    /// the client says about the link is about all surfaces together.
-    pub share_permille: AtomicU64,
     /// When recent frames were sent, and how long they took to be decoded.
     acks: Mutex<AckTimes>,
 }
@@ -158,8 +150,6 @@ impl Default for Shared {
             delivery: Mutex::new(None),
             blocked_since_us: AtomicU64::new(0),
             geometry: Mutex::new(Geometry::default()),
-            sent_bytes: AtomicU64::new(0),
-            share_permille: AtomicU64::new(1000),
             acks: Mutex::new(AckTimes::default()),
         }
     }
@@ -168,10 +158,6 @@ impl Default for Shared {
 impl Shared {
     /// The client decoded every frame up to `seq`.
     pub fn decoded(&self, seq: u64) {
-        // Of an earlier surface with this id.
-        if seq >= self.next_seq.load(Ordering::Relaxed) {
-            return;
-        }
         if self.decoded_below.fetch_max(seq + 1, Ordering::Relaxed) <= seq {
             let now = self.epoch.elapsed().as_micros() as u64;
             self.last_decoded_us.store(now, Ordering::Relaxed);
@@ -332,9 +318,7 @@ pub fn spawn(
                     return;
                 }
                 tracing::error!("pipeline failed: {e:#}");
-                let _ = p
-                    .events
-                    .send(Event::Failed(p.config.surface, format!("{e:#}")));
+                let _ = p.events.send(Event::Failed(format!("{e:#}")));
             }
         })
         .expect("spawn pipeline thread")
@@ -445,11 +429,7 @@ impl RateWindow {
             .delivery
             .lock()
             .filter(|(at, _)| *at >= self.start)
-            .map(|(_, mut r)| {
-                let share = shared.share_permille.load(Ordering::Relaxed);
-                r.delivered_kbps = (r.delivered_kbps as u64 * share / 1000) as u32;
-                r
-            });
+            .map(|(_, r)| r);
         let cwnd = shared.cwnd.load(Ordering::Relaxed);
         crate::ratecontrol::Sample {
             rtt,
@@ -495,17 +475,14 @@ impl Pipeline {
     /// target. Without `resize` it claims the display only when it is the
     /// one to create it; with it, it resizes the display to its mode.
     fn claim_virtual(&mut self, resize: bool) {
-        let capture::Target::Virtual(mode, number) = self.config.target else {
+        let capture::Target::Virtual(mode) = self.config.target else {
             self.virtual_claim = None;
             return;
         };
         match &mut self.virtual_claim {
             Some(claim) if resize => claim.set(mode),
             Some(_) => {}
-            None => {
-                self.virtual_claim =
-                    capture::claim_virtual(self.config.source, mode, number, resize)
-            }
+            None => self.virtual_claim = capture::claim_virtual(self.config.source, mode, resize),
         }
     }
 
@@ -535,7 +512,7 @@ impl Pipeline {
                         self.send(Event::Notice("Capture resumed".into()))?;
                     }
                     if !self.shared_display_noticed
-                        && let capture::Target::Virtual(mode, _) = self.config.target
+                        && let capture::Target::Virtual(mode) = self.config.target
                     {
                         let (width, height) = c.size();
                         if (width, height) != (mode.width, mode.height) {
@@ -563,7 +540,7 @@ impl Pipeline {
                     if !reported && started.elapsed() >= Duration::from_millis(1500) {
                         reported = true;
                         self.send(Event::Notice(format!("Capture unavailable: {e:#}")))?;
-                        if self.needs_picture() {
+                        if matches!(self.config.target, capture::Target::Display(_)) {
                             self.send(Event::NoPicture)?;
                         }
                     }
@@ -576,8 +553,8 @@ impl Pipeline {
                         }
                         Ok(Cmd::Target(target)) => Some((target, false)),
                         Ok(Cmd::VirtualMode(mode)) => Some((
-                            capture::Target::for_surface(mode, self.config.surface),
-                            matches!(self.config.target, capture::Target::Virtual(..)),
+                            capture::Target::Virtual(mode),
+                            matches!(self.config.target, capture::Target::Virtual(_)),
                         )),
                         _ => None,
                     };
@@ -589,13 +566,6 @@ impl Pipeline {
                 }
             }
         }
-    }
-
-    /// Whether the session is to show something else if this display shows
-    /// nothing: the only one it has to show.
-    fn needs_picture(&self) -> bool {
-        self.config.surface == oriel_proto::MAIN_SURFACE
-            && matches!(self.config.target, capture::Target::Display(_))
     }
 
     fn rtt(&self) -> Duration {
@@ -836,8 +806,8 @@ impl Pipeline {
                         }
                     }
                     Cmd::VirtualMode(mode) => {
-                        let resize = matches!(self.config.target, capture::Target::Virtual(..));
-                        let target = capture::Target::for_surface(mode, self.config.surface);
+                        let resize = matches!(self.config.target, capture::Target::Virtual(_));
+                        let target = capture::Target::Virtual(mode);
                         // Claimed even for the mode it already asked for:
                         // another client may have resized the display since.
                         let changed = self.config.target != target;
@@ -891,7 +861,7 @@ impl Pipeline {
             if !has_frame
                 && !no_picture_reported
                 && opened.elapsed() >= NO_PICTURE_AFTER
-                && self.needs_picture()
+                && matches!(self.config.target, capture::Target::Display(_))
             {
                 no_picture_reported = true;
                 tracing::info!("the captured display shows nothing");
@@ -919,7 +889,6 @@ impl Pipeline {
                 {
                     if (prev.x, prev.y) != (state.x, state.y) {
                         self.send(Event::CursorPos {
-                            surface: self.config.surface,
                             x: state.x,
                             y: state.y,
                         })?;
@@ -992,7 +961,7 @@ impl Pipeline {
                 );
                 window_held = 0;
                 window_gap = Duration::ZERO;
-                let health = oriel_proto::HostHealth {
+                self.send(Event::Health(oriel_proto::HostHealth {
                     sent_fps: window_encoded.min(u16::MAX as u32) as u16,
                     wanted_fps: wanted.min(u16::MAX as u32) as u16,
                     network_limited: slow,
@@ -1002,8 +971,7 @@ impl Pipeline {
                     } else {
                         enc_kbps
                     },
-                };
-                self.send(Event::Health(self.config.surface, health))?;
+                }))?;
                 window_start = Instant::now();
                 window_captured = 0;
                 window_encoded = 0;

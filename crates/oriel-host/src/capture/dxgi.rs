@@ -854,7 +854,6 @@ impl Capturer for DxgiCapturer {
             top: r.top,
             width: self.dup.size.0,
             height: self.dup.size.1,
-            session: 0,
         }
     }
 

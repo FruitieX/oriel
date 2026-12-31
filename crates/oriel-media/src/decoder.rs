@@ -93,12 +93,12 @@ pub struct DmabufPlane {
     pub modifier: u64,
 }
 
-/// An 8-bit NV12 hardware frame exported as DMA-BUF planes (VAAPI, V4L2).
-/// While it lives the decoder will not reuse its surface.
+/// An 8-bit NV12 hardware frame exported as DMA-BUF planes (VAAPI). While
+/// it lives the decoder will not reuse its surface.
 #[cfg(target_os = "linux")]
 pub struct DmabufFrame {
-    /// Keeps the surface and its descriptors.
-    _owner: Box<dyn Send>,
+    /// The DRM PRIME mapping, which references the VAAPI frame.
+    frame: *mut ff::AVFrame,
     /// Identifies the decoder surface: the same surface always exports the
     /// same memory, so its imported textures can be reused.
     pub surface: usize,
@@ -115,40 +115,12 @@ pub struct DmabufFrame {
 }
 
 #[cfg(target_os = "linux")]
-impl DmabufFrame {
-    pub(crate) fn new(
-        owner: Box<dyn Send>,
-        surface: usize,
-        buffer: u64,
-        (width, height): (u32, u32),
-        planes: [DmabufPlane; 2],
-        matrix: ColorMatrix,
-        full_range: bool,
-    ) -> Self {
-        Self {
-            _owner: owner,
-            surface,
-            buffer,
-            width,
-            height,
-            planes,
-            matrix,
-            full_range,
-        }
-    }
-}
-
-/// A DRM PRIME mapping, which references the VAAPI frame.
-#[cfg(target_os = "linux")]
-struct Mapping(*mut ff::AVFrame);
+unsafe impl Send for DmabufFrame {}
 
 #[cfg(target_os = "linux")]
-unsafe impl Send for Mapping {}
-
-#[cfg(target_os = "linux")]
-impl Drop for Mapping {
+impl Drop for DmabufFrame {
     fn drop(&mut self) {
-        unsafe { ff::av_frame_free(&mut self.0) };
+        unsafe { ff::av_frame_free(&mut self.frame) };
     }
 }
 
@@ -263,10 +235,6 @@ impl FfDecoder {
     }
 
     unsafe fn try_hardware(&mut self, decoder: *const ff::AVCodec) {
-        #[cfg(target_os = "linux")]
-        if !crate::util::vaapi_libraries() {
-            return;
-        }
         for &ty in hw_device_types() {
             unsafe {
                 let mut i = 0;
@@ -443,7 +411,7 @@ impl FfDecoder {
                 file.metadata().map(|m| m.ino()).unwrap_or(0)
             };
             let frame = DmabufFrame {
-                _owner: Box::new(Mapping(map)),
+                frame: map,
                 surface: (*src).data[3] as usize,
                 buffer,
                 width: (*src).width as u32,
@@ -529,8 +497,6 @@ pub struct Decoder {
 
 enum DecoderInner {
     Ff(FfDecoder),
-    #[cfg(target_os = "linux")]
-    V4l2(crate::v4l2::V4l2Decoder),
     Pyro(crate::pyrowave::PyroDecoder),
 }
 
@@ -540,8 +506,7 @@ impl Decoder {
     }
 
     /// Like [`Decoder::open`]; with `export_dmabuf`, hardware frames are
-    /// returned as [`Frame::Dmabuf`] where possible (Linux: VAAPI, or V4L2
-    /// on ARM).
+    /// returned as [`Frame::Dmabuf`] where possible (Linux VAAPI).
     /// `full_chroma` says whether the stream is 4:4:4, which PyroWave's
     /// decoder must know up front (FFmpeg's find out from the stream).
     pub fn open_with(
@@ -564,20 +529,6 @@ impl Decoder {
                 .into(),
             });
         }
-        // Only for DMA-BUFs: its memory is slow to read on the CPU.
-        #[cfg(target_os = "linux")]
-        if hardware && export_dmabuf {
-            match crate::v4l2::V4l2Decoder::open(codec, width, height) {
-                Some(Ok(dec)) => {
-                    return Ok(Self {
-                        description: dec.description().to_string(),
-                        inner: DecoderInner::V4l2(dec),
-                    });
-                }
-                Some(Err(e)) => tracing::warn!("V4L2 decoder unavailable: {e:#}"),
-                None => {}
-            }
-        }
         let dec = FfDecoder::open(codec, hardware, export_dmabuf)?;
         Ok(Self {
             description: dec.description.clone(),
@@ -590,7 +541,7 @@ impl Decoder {
     pub fn description(&self) -> &str {
         match &self.inner {
             DecoderInner::Ff(d) => &d.description,
-            _ => &self.description,
+            DecoderInner::Pyro(_) => &self.description,
         }
     }
 
@@ -609,8 +560,6 @@ impl Decoder {
     pub fn decode_frame(&mut self, data: &[u8]) -> Result<Option<Frame>> {
         match &mut self.inner {
             DecoderInner::Ff(d) => d.decode(data),
-            #[cfg(target_os = "linux")]
-            DecoderInner::V4l2(d) => Ok(d.decode(data)?.map(Frame::Dmabuf)),
             DecoderInner::Pyro(d) => Ok(d.decode(data)?.map(Frame::Cpu)),
         }
     }
@@ -842,9 +791,8 @@ pub(crate) mod tests {
 
     #[test]
     fn pyrowave_full_chroma_keeps_colour_detail() {
-        // The library, and a GPU it runs on.
-        if let Err(e) = Decoder::open(Codec::PyroWave, 256, 64, true) {
-            eprintln!("skipping: {e:#}");
+        if !crate::pyrowave::available() {
+            eprintln!("skipping: no PyroWave");
             return;
         }
         // The library loads on CI runners, but their GPUs have no PyroWave.

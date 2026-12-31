@@ -7,7 +7,7 @@ pub mod app;
 pub mod autostart;
 pub mod config;
 pub mod connection;
-pub mod decode;
+mod decode;
 mod delivery;
 mod diagnostics;
 pub mod hub;
@@ -38,14 +38,13 @@ mod reconnect;
 mod render;
 pub mod session;
 pub mod settings_ui;
-pub mod stats;
+mod stats;
 pub mod theme;
 pub mod timeline;
 mod touch;
 #[cfg(windows)]
 mod tray;
 pub mod update;
-pub mod video;
 #[cfg(windows)]
 mod winkeys;
 

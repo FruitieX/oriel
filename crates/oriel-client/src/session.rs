@@ -9,10 +9,7 @@ use std::{
 
 use anyhow::Result;
 use oriel_net::{ControlStream, read_frame, read_known, write_msg};
-use oriel_proto::{
-    ClientMsg, Datagram, HostMsg, InputEvent, MAIN_SURFACE, StreamSettings, SurfaceId,
-    SurfaceSource, fec,
-};
+use oriel_proto::{ClientMsg, Datagram, HostMsg, InputEvent, StreamSettings, fec};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
@@ -21,7 +18,6 @@ use crate::{decode, stats::Stats};
 pub enum UiEvent {
     Host(HostMsg),
     CursorPosition {
-        surface: SurfaceId,
         x: i32,
         y: i32,
     },
@@ -58,11 +54,8 @@ pub struct Session {
     pub conn: quinn::Connection,
     ctl: mpsc::UnboundedSender<ClientMsg>,
     input: mpsc::UnboundedSender<InputEvent>,
-    /// The main surface's frames and statistics.
     pub frames: decode::FrameSlot,
     pub stats: Arc<Mutex<Stats>>,
-    decoders: Decoders,
-    sink: Sink,
     pub clock: Arc<Mutex<crate::stats::ClockSync>>,
     /// When the host last answered a ping.
     pub last_pong: Arc<Mutex<Instant>>,
@@ -81,40 +74,6 @@ pub struct Session {
 impl Session {
     pub fn send(&self, msg: ClientMsg) {
         let _ = self.ctl.send(msg);
-    }
-
-    /// Stream another display as well, as surface `id` (the host speaks
-    /// [`oriel_proto::MULTI_SURFACE_PROTOCOL`] or later).
-    pub fn add_surface(&self, id: SurfaceId, source: SurfaceSource) -> SurfaceFrames {
-        let surface = self.spawn_decoder(id);
-        self.send(ClientMsg::AddSurface { id, source });
-        surface
-    }
-
-    /// Show something else on an added surface.
-    pub fn switch_surface(&self, id: SurfaceId, source: SurfaceSource) {
-        self.send(ClientMsg::AddSurface { id, source });
-    }
-
-    pub fn remove_surface(&self, id: SurfaceId) {
-        self.send(ClientMsg::RemoveSurface { id });
-        self.decoders.lock().remove(&id);
-    }
-
-    fn spawn_decoder(&self, id: SurfaceId) -> SurfaceFrames {
-        let surface = SurfaceFrames::default();
-        let decoder = decode::spawn(
-            id,
-            self.conn.clone(),
-            self.ctl.clone(),
-            surface.frames.clone(),
-            surface.stats.clone(),
-            self.hardware_decode.clone(),
-            self.interop.clone(),
-            self.sink.clone(),
-        );
-        self.decoders.lock().insert(id, decoder);
-        surface
     }
 
     pub fn input(&self, event: InputEvent) {
@@ -158,17 +117,6 @@ impl Session {
             conn.close(0u32.into(), b"bye");
         });
     }
-}
-
-/// The decoder of each surface streamed.
-type Decoders =
-    Arc<Mutex<std::collections::HashMap<SurfaceId, crossbeam_channel::Sender<decode::Job>>>>;
-
-/// An added surface's decoded frames and statistics.
-#[derive(Clone, Default)]
-pub struct SurfaceFrames {
-    pub frames: decode::FrameSlot,
-    pub stats: Arc<Mutex<Stats>>,
 }
 
 /// What a session asks for and uses locally.
@@ -297,7 +245,6 @@ pub fn start(
     let frames = decode::FrameSlot::default();
     let hardware_decode = Arc::new(std::sync::atomic::AtomicBool::new(hardware_decode));
     let decoder = decode::spawn(
-        MAIN_SURFACE,
         conn.clone(),
         ctl_tx.clone(),
         frames.clone(),
@@ -306,7 +253,6 @@ pub fn start(
         interop.clone(),
         sink.clone(),
     );
-    let decoders: Decoders = Arc::new(Mutex::new([(MAIN_SURFACE, decoder)].into()));
 
     let speaker = Arc::new(Mutex::new(Speaker { player: None }));
     // Opening audio devices can take a while; the picture does not wait.
@@ -433,7 +379,6 @@ pub fn start(
 
     let recovery = ctl_tx.clone();
     let frame_conn = conn.clone();
-    let frame_decoders = decoders.clone();
     let frame_stats = stats.clone();
     let frame_clock = clock.clone();
     // Debugging aid: emulate a link of this many kbit/s.
@@ -526,10 +471,7 @@ pub fn start(
                     Ok(_) => continue,
                     Err(_) => {
                         tracing::warn!(stream = %stream.id(), "frame header missed deadline");
-                        // It does not say of which surface.
-                        for &id in frame_decoders.lock().keys() {
-                            let _ = recovery.send(decode::keyframe_request(id));
-                        }
+                        let _ = recovery.send(ClientMsg::RequestKeyframe);
                         continue;
                     }
                 };
@@ -585,7 +527,7 @@ pub fn start(
                         }
                         Err(_) => {
                             tracing::warn!(seq = header.seq, "frame missed deadline");
-                            let _ = recovery.send(decode::keyframe_request(header.surface));
+                            let _ = recovery.send(ClientMsg::RequestKeyframe);
                             let _ = stream.stop(0u32.into());
                             continue 'frames;
                         }
@@ -609,10 +551,6 @@ pub fn start(
                 {
                     let _ = frame_conn.send_datagram(bytes.into());
                 }
-                let Some(decoder) = frame_decoders.lock().get(&header.surface).cloned() else {
-                    // Of a surface removed just now.
-                    continue;
-                };
                 if decoder.send((header, data, now)).is_err() {
                     anyhow::bail!("the decoder stopped");
                 }
@@ -640,8 +578,8 @@ pub fn start(
                 audio = (Instant::now(), 0);
             }
             match oriel_proto::decode(&bytes) {
-                Ok(Datagram::CursorPosition { surface, x, y }) => {
-                    dg_sink(UiEvent::CursorPosition { surface, x, y })
+                Ok(Datagram::CursorPosition { x, y, .. }) => {
+                    dg_sink(UiEvent::CursorPosition { x, y })
                 }
                 Ok(Datagram::Audio { seq, data }) => {
                     audio.1 += 1;
@@ -658,7 +596,6 @@ pub fn start(
     });
 
     let closed_conn = conn.clone();
-    let closed_sink = sink.clone();
     tokio::spawn(async move {
         let reason = closed_conn.closed().await;
         let (reason, retry) = match reason {
@@ -669,7 +606,7 @@ pub fn start(
             quinn::ConnectionError::TimedOut => ("connection timed out".into(), true),
             other => (other.to_string(), true),
         };
-        closed_sink(UiEvent::Closed { reason, retry });
+        sink(UiEvent::Closed { reason, retry });
     });
 
     Session {
@@ -678,8 +615,6 @@ pub fn start(
         input: input_tx,
         frames,
         stats,
-        decoders,
-        sink,
         clock,
         last_pong,
         interop,

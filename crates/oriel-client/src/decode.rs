@@ -12,7 +12,7 @@ use oriel_media::ColorMatrix;
 #[cfg(target_os = "linux")]
 use oriel_media::Frame;
 use oriel_media::{DecodedFrame, Decoder};
-use oriel_proto::{ClientMsg, Codec, Datagram, FrameHeader, MAIN_SURFACE, SurfaceId};
+use oriel_proto::{ClientMsg, Codec, Datagram, FrameHeader};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
@@ -402,17 +402,7 @@ const STALE: Duration = Duration::from_millis(250);
 /// A decoder with what it was opened for: codec, size, 4:4:4, hardware.
 type Opened = (VideoDecoder, Codec, (u32, u32), bool, bool);
 
-/// Asks the host for a keyframe of `surface`.
-pub fn keyframe_request(surface: SurfaceId) -> ClientMsg {
-    match surface {
-        MAIN_SURFACE => ClientMsg::RequestKeyframe,
-        id => ClientMsg::RequestSurfaceKeyframe { id },
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn spawn(
-    surface: SurfaceId,
     conn: quinn::Connection,
     ctl: mpsc::UnboundedSender<ClientMsg>,
     slot: FrameSlot,
@@ -458,9 +448,6 @@ pub fn spawn(
             let zero_copy_possible = |codec: Codec, _full_chroma: bool, _hardware: bool| {
                 codec == Codec::PyroWave && interop.lock().is_some()
             };
-            let request_keyframe = || {
-                let _ = ctl.send(keyframe_request(surface));
-            };
             let mut need_keyframe = false;
             let mut last_request = Instant::now() - Duration::from_secs(1);
             // The newest frame taken: a later one that is not the next
@@ -489,7 +476,7 @@ pub fn spawn(
                         let _ = conn.send_datagram(bytes.into());
                     }
                     need_keyframe = true;
-                    request_keyframe();
+                    let _ = ctl.send(ClientMsg::RequestKeyframe);
                     last_request = Instant::now();
                     last_seq = Some(header.seq);
                     continue;
@@ -562,7 +549,7 @@ pub fn spawn(
                 }
                 if need_keyframe && !header.keyframe {
                     if last_request.elapsed() > Duration::from_millis(250) {
-                        request_keyframe();
+                        let _ = ctl.send(ClientMsg::RequestKeyframe);
                         last_request = Instant::now();
                     }
                 } else {
@@ -608,13 +595,13 @@ pub fn spawn(
                             zero_copy_failed[path(header.codec)] = true;
                             decoder = None;
                             need_keyframe = true;
-                            request_keyframe();
+                            let _ = ctl.send(ClientMsg::RequestKeyframe);
                             last_request = Instant::now();
                         }
                         Err(e) => {
                             tracing::warn!(seq = header.seq, "decode error: {e:#}");
                             need_keyframe = true;
-                            request_keyframe();
+                            let _ = ctl.send(ClientMsg::RequestKeyframe);
                             last_request = Instant::now();
                         }
                     }

@@ -21,8 +21,8 @@ use objc2_core_graphics::{
     CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGColorSpace,
     CGCompleteDisplayConfiguration, CGConfigureDisplayMirrorOfDisplay, CGConfigureOption,
     CGContext, CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayMirrorsDisplay, CGDisplayMode,
-    CGDisplaySetDisplayMode, CGDisplayVendorNumber, CGError, CGEvent, CGGetOnlineDisplayList,
-    CGImage, CGRestorePermanentDisplayConfiguration, kCGColorSpaceSRGB, kCGNullDirectDisplay,
+    CGDisplaySetDisplayMode, CGError, CGEvent, CGGetOnlineDisplayList, CGImage,
+    CGRestorePermanentDisplayConfiguration, kCGColorSpaceSRGB, kCGNullDirectDisplay,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::kCVPixelFormatType_32BGRA;
@@ -77,8 +77,8 @@ impl ScreenCapturer {
     pub fn open(target: super::Target) -> Result<Self> {
         match target {
             super::Target::Display(index) => Self::open_display(mac::display(index)?, None),
-            super::Target::Virtual(mode, number) => {
-                let display = virtual_display(mode, number)?;
+            super::Target::Virtual(mode) => {
+                let display = virtual_display(mode)?;
                 Self::open_display(display.id(), Some(display.clone())).inspect_err(|_| {
                     // The pipeline retries: keep the display for that, rather
                     // than adding and removing one every time.
@@ -189,7 +189,6 @@ impl Capturer for ScreenCapturer {
             top: self.bounds.origin.y as i32,
             width: self.size.0,
             height: self.size.1,
-            session: 0,
         }
     }
 
@@ -375,29 +374,25 @@ fn unpremultiply(rgba: &mut [u8]) {
     }
 }
 
-/// The virtual displays in use, by mode and number.
-type Running = ((VirtualMode, u32), Weak<VirtualDisplay>);
-static RUNNING: Mutex<Vec<Running>> = Mutex::new(Vec::new());
-/// Whether the Mac's own displays mirror the first virtual one
-/// (`set_mirror`).
+/// The virtual display in use, and its mode.
+static CURRENT: Mutex<Option<(VirtualMode, Weak<VirtualDisplay>)>> = Mutex::new(None);
+/// Whether the Mac's own displays mirror the virtual one (`set_mirror`).
 static MIRROR: AtomicBool = AtomicBool::new(false);
 
-/// The virtual display of this number and mode, created on first use.
-fn virtual_display(mode: VirtualMode, number: u32) -> Result<Arc<VirtualDisplay>> {
-    let mut running = RUNNING.lock();
-    running.retain(|(_, display)| display.strong_count() > 0);
-    if let Some(display) = running
-        .iter()
-        .find(|(key, _)| *key == (mode, number))
-        .and_then(|(_, display)| display.upgrade())
+/// The virtual display in this mode, created on first use.
+fn virtual_display(mode: VirtualMode) -> Result<Arc<VirtualDisplay>> {
+    let mut current = CURRENT.lock();
+    if let Some((m, display)) = current.as_ref()
+        && *m == mode
+        && let Some(display) = display.upgrade()
     {
         return Ok(display);
     }
-    let display = Arc::new(VirtualDisplay::new(mode, number)?);
-    if number == 0 && MIRROR.load(Ordering::Relaxed) {
+    let display = Arc::new(VirtualDisplay::new(mode)?);
+    if MIRROR.load(Ordering::Relaxed) {
         mirror(display.id(), true);
     }
-    running.push(((mode, number), Arc::downgrade(&display)));
+    *current = Some((mode, Arc::downgrade(&display)));
     Ok(display)
 }
 
@@ -408,19 +403,13 @@ pub fn set_mirror(on: bool) {
     if MIRROR.swap(on, Ordering::Relaxed) == on {
         return;
     }
-    // The newest: one in an earlier mode may still be going.
-    let display = RUNNING
-        .lock()
-        .iter()
-        .rev()
-        .filter(|((_, number), _)| *number == 0)
-        .find_map(|(_, d)| d.upgrade());
+    let display = CURRENT.lock().as_ref().and_then(|(_, d)| d.upgrade());
     if let Some(display) = display {
         mirror(display.id(), on);
     }
 }
 
-/// Every display of the Mac's own mirrors `id` (or stops mirroring it). Only for as
+/// Every other display mirrors `id` (or stops mirroring it). Only for as
 /// long as this process runs: macOS undoes it should oriel crash.
 fn mirror(id: CGDirectDisplayID, on: bool) {
     let mut ids = [0; 32];
@@ -435,8 +424,6 @@ fn mirror(id: CGDirectDisplayID, on: bool) {
         .iter()
         .copied()
         .filter(|&d| d != id && (on || CGDisplayMirrorsDisplay(d) == id))
-        // Those a session streams besides show their own picture.
-        .filter(|&d| CGDisplayVendorNumber(d) != mac::VIRTUAL_VENDOR)
         .collect();
     if others.is_empty() {
         return;

@@ -22,8 +22,6 @@ mod encoder;
 pub mod pyrowave;
 #[cfg(not(target_os = "android"))]
 mod util;
-#[cfg(target_os = "linux")]
-mod v4l2;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
 
