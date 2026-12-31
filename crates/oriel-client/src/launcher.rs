@@ -546,7 +546,7 @@ impl Launcher {
         }
         // The viewer opens where the start window is, as a rule.
         let monitor = self.gfx.as_ref().and_then(|(w, ..)| w.current_monitor());
-        let screen = app::screen_size(monitor, event_loop);
+        let screen = app::screen(monitor, event_loop);
         if early && screen.is_none() {
             return;
         }
@@ -565,7 +565,7 @@ impl Launcher {
                 ViewerOptions::from_config(&target, self.config.clone(), Some(self.paths.clone()))
             }
         };
-        options.fit_screen(screen);
+        options.fit_screen(screen.as_ref());
         let pending: Pending<Connected> = Default::default();
         let (out, wake) = (pending.clone(), self.wake.clone());
         let (paths, settings) = (self.paths.clone(), options.settings.clone());

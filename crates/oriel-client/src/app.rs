@@ -26,7 +26,7 @@ use winit::{
 };
 
 use crate::{
-    config::{ClientConfig, Effective, Resolution},
+    config::{ClientConfig, Effective, Resolution, Screen},
     connection,
     keymap::{Bindings, Command},
     reconnect::Reconnect,
@@ -91,16 +91,18 @@ impl ViewerOptions {
         }
     }
 
-    /// With "This screen", ask for `screen`'s size (physical pixels) from
-    /// the start, for the extra display too: the window is not there yet to
-    /// say. A Windows host would otherwise add its extra display at the
-    /// saved size, then remove it and add it again at this one.
-    pub fn fit_screen(&mut self, screen: Option<(u32, u32)>) {
-        let resolution = self.config.effective(Some(&self.target)).resolution;
+    /// With "This screen", ask for `screen`'s size (scaled) from the start,
+    /// for the extra display too: the window is not there yet to say. A
+    /// Windows host would otherwise add its extra display at the saved
+    /// size, then remove it and add it again at this one.
+    pub fn fit_screen(&mut self, screen: Option<&Screen>) {
+        let resolution = self
+            .config
+            .resolution(&self.target, screen.map(|s| s.id.as_str()));
         if !matches!(resolution, Resolution::Client(_)) {
             return;
         }
-        let Some((width, height)) = resolution.size(screen) else {
+        let Some((width, height)) = resolution.size(screen.map(|s| s.size)) else {
             return;
         };
         self.settings.resolution = Some((width, height));
@@ -111,21 +113,20 @@ impl ViewerOptions {
     }
 }
 
-/// The size of the screen a window on `monitor` (or else the primary or
-/// only one) shows on, in physical pixels.
-pub fn screen_size(
+/// The screen a window on `monitor` (or else the primary or only one)
+/// shows on.
+pub fn screen(
     monitor: Option<winit::monitor::MonitorHandle>,
     event_loop: &ActiveEventLoop,
-) -> Option<(u32, u32)> {
-    let monitor = monitor
+) -> Option<Screen> {
+    monitor
         .or_else(|| event_loop.primary_monitor())
         .or_else(|| {
             let mut all = event_loop.available_monitors();
             let first = all.next();
             all.next().is_none().then_some(first).flatten()
-        })?;
-    let size = monitor.size();
-    Some((size.width, size.height))
+        })
+        .map(Screen::from)
 }
 
 /// Why the viewer window went away.
@@ -609,11 +610,7 @@ impl Viewer {
             options.settings.auto_codec = self.options.settings.auto_codec;
         }
         options.screenshot = self.options.screenshot.clone();
-        options.fit_screen(
-            self.window()
-                .and_then(|w| w.current_monitor())
-                .map(|m| (m.size().width, m.size().height)),
-        );
+        options.fit_screen(self.screen().as_ref());
         options
     }
 
@@ -1126,6 +1123,17 @@ impl Viewer {
         self.gestures.set_steady(false);
     }
 
+    /// Release modifiers whose release never arrived: macOS keeps it to
+    /// itself while it handles a shortcut of its own (Cmd+Ctrl+Shift+4
+    /// selects a part of the screen), without taking the focus away. The
+    /// next event of any kind tells, before it is handled itself.
+    fn release_lost_modifiers(&mut self) {
+        for usage in lost_modifiers(&self.keys_down, self.modifiers) {
+            tracing::debug!(usage, "releasing a modifier let go unseen");
+            self.send_key(usage, false);
+        }
+    }
+
     fn set_menu(&mut self, open: bool) {
         if self.menu_open == open {
             return;
@@ -1418,7 +1426,8 @@ impl Viewer {
 
     /// A key of this computer's keyboard, for the host.
     fn send_key(&mut self, usage: u16, pressed: bool) {
-        if !self.keys_to_host() {
+        // A key the host has down is released whatever happened since.
+        if pressed && !self.keys_to_host() {
             return;
         }
         if pressed {
@@ -1601,7 +1610,7 @@ impl Viewer {
                 }
                 continue;
             }
-            if !self.keys_to_host() {
+            if down && !self.keys_to_host() {
                 continue;
             }
             if down {
@@ -1635,7 +1644,11 @@ impl Viewer {
         }
     }
 
-    /// Switch to the next (`step` 1) or previous (-1) host display.
+    /// The screen this window is on.
+    fn screen(&self) -> Option<Screen> {
+        self.window()?.current_monitor().map(Screen::from)
+    }
+
     /// The mode of the monitor this window is on.
     fn monitor_mode(&self) -> Option<VirtualMode> {
         let monitor = self.window()?.current_monitor()?;
@@ -1649,6 +1662,7 @@ impl Viewer {
         })
     }
 
+    /// Switch to the next (`step` 1) or previous (-1) host display.
     fn cycle_display(&mut self, step: isize) {
         let n = self.displays.len();
         if n < 2 {
@@ -1766,14 +1780,14 @@ impl Viewer {
 
     /// Look for problems that explain a slow stream, once a second.
     /// Ask the host for the resolution the settings want, which for "this
-    /// computer's" follows the screen the window is on.
+    /// computer's" follows the screen the window is on (and its scale).
     fn update_resolution(&mut self) {
-        let screen = self
-            .window()
-            .and_then(|w| w.current_monitor())
-            .map(|m| (m.size().width, m.size().height));
-        let wanted = self.in_force.resolution.size(screen);
-        if matches!(self.in_force.resolution, Resolution::Client(_)) && screen.is_none() {
+        let screen = self.screen();
+        let resolution = self
+            .config
+            .resolution(&self.options.target, screen.as_ref().map(|s| s.id.as_str()));
+        let wanted = resolution.size(screen.as_ref().map(|s| s.size));
+        if matches!(resolution, Resolution::Client(_)) && screen.is_none() {
             return;
         }
         if wanted != self.sent_resolution {
@@ -2263,6 +2277,7 @@ impl Viewer {
             display,
             virtual_ok: self.virtual_ok,
             monitor_mode: self.monitor_mode(),
+            screen: self.screen().map(|s| s.id),
             modes: self
                 .displays
                 .iter()
@@ -2314,6 +2329,21 @@ enum Action {
 const SWITCH_WITHIN: Duration = Duration::from_secs(5);
 
 const POINTER_SETTLES: Duration = Duration::from_millis(500);
+
+/// The modifier keys in `down` that are up according to `state`.
+fn lost_modifiers(down: &HashSet<u16>, state: ModifiersState) -> Vec<u16> {
+    use oriel_proto::keys::*;
+    down.iter()
+        .copied()
+        .filter(|&usage| match usage {
+            CONTROL_LEFT | CONTROL_RIGHT => !state.control_key(),
+            SHIFT_LEFT | SHIFT_RIGHT => !state.shift_key(),
+            ALT_LEFT | ALT_RIGHT => !state.alt_key(),
+            META_LEFT | META_RIGHT => !state.super_key(),
+            _ => false,
+        })
+        .collect()
+}
 
 /// Modifiers the touch key row latches: label and HID usage.
 const STICKY: [(&str, u16); 4] = [
@@ -3299,7 +3329,14 @@ impl ApplicationHandler<UiEvent> for Viewer {
                 }
             }
             WindowEvent::Focused(focused) => self.set_focused(focused),
-            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+                // Elsewhere the state follows the keyboard layout, not the
+                // keys: AltGr is no Alt, and Ctrl may be remapped.
+                if cfg!(target_os = "macos") {
+                    self.release_lost_modifiers();
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => self.handle_key(&event),
             WindowEvent::CursorMoved { position, .. } => self.handle_pointer_moved(position),
             WindowEvent::Touch(t) => self.handle_touch(t),
@@ -3781,17 +3818,48 @@ fn offered_codecs(choice: &str) -> (Vec<oriel_proto::Codec>, bool) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn finds_modifiers_released_unseen() {
+        use oriel_proto::keys;
+        use winit::keyboard::ModifiersState;
+        let down = [
+            keys::CONTROL_LEFT,
+            keys::SHIFT_RIGHT,
+            keys::META_LEFT,
+            keys::ENTER,
+        ]
+        .into();
+        let lost = |state| {
+            let mut lost = super::lost_modifiers(&down, state);
+            lost.sort();
+            lost
+        };
+        assert_eq!(
+            lost(ModifiersState::empty()),
+            [keys::CONTROL_LEFT, keys::META_LEFT, keys::SHIFT_RIGHT]
+        );
+        assert_eq!(
+            lost(ModifiersState::CONTROL | ModifiersState::SHIFT),
+            [keys::META_LEFT]
+        );
+        assert!(
+            lost(ModifiersState::CONTROL | ModifiersState::SHIFT | ModifiersState::SUPER)
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn this_screen_sizes_the_extra_display_from_the_start() {
         use super::ViewerOptions;
-        use crate::config::ClientConfig;
+        use crate::config::{ClientConfig, Screen};
         use oriel_proto::VirtualMode;
         let mut config = ClientConfig::default();
         let h = config.host_mut("pc");
         h.virtual_display = Some("1920x1080@120".into());
         h.resolution = Some("client".into());
+        let screen = Screen::new(Some("DP-1".into()), (1920, 1200));
         let mut o = ViewerOptions::from_config("pc", config.clone(), None);
         assert_eq!(o.settings.resolution, None);
-        o.fit_screen(Some((1920, 1200)));
+        o.fit_screen(Some(&screen));
         assert_eq!(o.settings.resolution, Some((1920, 1200)));
         let mode = VirtualMode {
             width: 1920,
@@ -3799,6 +3867,14 @@ mod tests {
             refresh_hz: 120,
         };
         assert_eq!(o.settings.virtual_display, Some(mode));
+        // So does the scale chosen on that screen.
+        let mut scaled = config.clone();
+        scaled
+            .host_mut("pc")
+            .set_scale_on(Some(screen.id.as_str()), 0.5);
+        let mut o = ViewerOptions::from_config("pc", scaled, None);
+        o.fit_screen(Some(&screen));
+        assert_eq!(o.settings.resolution, Some((960, 600)));
         // Not knowing the screen leaves the saved size to the window.
         let mut o = ViewerOptions::from_config("pc", config.clone(), None);
         o.fit_screen(None);
@@ -3807,7 +3883,7 @@ mod tests {
         // A fixed size stays as it is.
         config.host_mut("pc").resolution = Some("1280x720".into());
         let mut o = ViewerOptions::from_config("pc", config, None);
-        o.fit_screen(Some((1920, 1200)));
+        o.fit_screen(Some(&screen));
         assert_eq!(o.settings.resolution, Some((1280, 720)));
         assert_eq!(o.settings.virtual_display.map(|m| m.height), Some(1080));
     }

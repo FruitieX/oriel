@@ -33,6 +33,8 @@ pub struct Live {
     pub virtual_ok: bool,
     /// The mode of the client's own screen.
     pub monitor_mode: Option<VirtualMode>,
+    /// That screen's [`crate::config::Screen::id`].
+    pub screen: Option<String>,
     /// Resolutions the streamed display can switch to.
     pub modes: Vec<(u32, u32)>,
     pub host_codecs: Vec<Codec>,
@@ -519,6 +521,13 @@ fn display_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
     }
     if let Some(live) = live {
         let effective = rows.config.effective(Some(&host));
+        let screen = live.screen.as_deref();
+        let resolution = rows.config.resolution(&host, screen);
+        let remembered = rows
+            .config
+            .hosts
+            .get(&host)
+            .map_or(1.0, |h| h.scale_on(screen));
         theme::section_title(ui, "Stream");
         ui.horizontal_wrapped(|ui| {
             for (id, name) in &live.displays {
@@ -550,7 +559,7 @@ fn display_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
         ui.add_space(10.0);
         grid(ui, "display", |ui| {
             if let Some(mode) = effective.virtual_display {
-                virtual_mode_rows(ui, rows, &host, live, mode, effective.resolution);
+                virtual_mode_rows(ui, rows, &host, live, mode, resolution, remembered);
                 // Only macOS hosts mirror their displays onto it.
                 let platform = rows
                     .config
@@ -583,17 +592,13 @@ fn display_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
                     Resolution::Client(_) => "This screen".to_string(),
                     Resolution::Host => "Host's own".to_string(),
                 };
-                let current = effective.resolution;
-                let scale = match current {
-                    Resolution::Client(s) => s,
-                    _ => 1.0,
-                };
+                let current = resolution;
                 let mut value = current;
                 egui::ComboBox::from_id_salt("resolution")
                     .width(rows.field)
                     .selected_text(label(value))
                     .show_ui(ui, |ui| {
-                        let choices = [Resolution::Host, Resolution::Client(scale)]
+                        let choices = [Resolution::Host, Resolution::Client(remembered)]
                             .into_iter()
                             .chain(live.modes.iter().map(|&(w, h)| Resolution::Fixed(w, h)));
                         for r in choices {
@@ -614,7 +619,7 @@ fn display_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
                     value = Resolution::Client(v);
                 }
                 if value != current {
-                    save_resolution(rows, &host, value);
+                    save_resolution(rows, &host, screen, value);
                 }
             }
             fullscreen_row(ui, rows);
@@ -642,6 +647,7 @@ fn fullscreen_row(ui: &mut Ui, rows: &mut Rows) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn virtual_mode_rows(
     ui: &mut Ui,
     rows: &mut Rows,
@@ -649,6 +655,7 @@ fn virtual_mode_rows(
     live: &Live,
     mode: VirtualMode,
     resolution: Resolution,
+    remembered: f32,
 ) {
     let mut sizes = vec![
         (1280, 720),
@@ -692,7 +699,7 @@ fn virtual_mode_rows(
                 .selectable_label(follows.is_some(), "This screen")
                 .clicked()
             {
-                follow = Some(follows.unwrap_or(1.0));
+                follow = Some(remembered);
             }
             for (w, h) in sizes {
                 let label = if native(w, h) {
@@ -739,6 +746,7 @@ fn virtual_mode_rows(
         save_resolution(
             rows,
             host,
+            live.screen.as_deref(),
             follow.map_or(Resolution::Host, Resolution::Client),
         );
     }
@@ -1425,8 +1433,10 @@ fn combo(ui: &mut Ui, id: &str, value: &mut String, choices: &[(&str, &str)], wi
 /// The scale slider of "This screen". Returns a new scale once dragging
 /// ends: each change switches the host's display mode.
 fn scale_row(ui: &mut Ui, scale: f32) -> Option<f32> {
-    ui.label("Scale")
-        .on_hover_text("Lower resolutions are lighter on the network and both computers");
+    ui.label("Scale").on_hover_text(
+        "Lower resolutions are lighter on the network and both computers. Remembered \
+         for each screen of this computer: the one oriel is on now has this scale.",
+    );
     let id = ui.make_persistent_id("resolution-scale");
     let mut v = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(scale);
     let slider = ui.add(
@@ -1452,13 +1462,15 @@ fn scale_row(ui: &mut Ui, scale: f32) -> Option<f32> {
     changed
 }
 
-fn save_resolution(rows: &mut Rows, host: &str, value: Resolution) {
+fn save_resolution(rows: &mut Rows, host: &str, screen: Option<&str>, value: Resolution) {
     let h = rows.config.host_mut(host);
     match value {
         Resolution::Host => h.resolution = None,
         Resolution::Client(scale) => {
             h.resolution = Some("client".into());
-            h.resolution_scale = Some(scale);
+            if scale != h.scale_on(screen) {
+                h.set_scale_on(screen, scale);
+            }
         }
         Resolution::Fixed(w, h2) => h.resolution = Some(format_resolution(Some((w, h2)))),
     }
