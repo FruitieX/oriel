@@ -1,0 +1,11 @@
+#!/bin/sh
+# Starts oriel's VR viewer on the Steam Frame (what the entry in Steam runs).
+# Arguments go to `oriel vr`, e.g. a computer's name.
+here=$(dirname "$(readlink -f "$0")")
+# Steam points these at its own runtime's libraries; SteamOS' are the ones
+# for this program.
+unset LD_LIBRARY_PATH LD_PRELOAD
+log=${XDG_STATE_HOME:-$HOME/.local/state}/oriel/vr.log
+mkdir -p "$(dirname "$log")"
+if [ -e "$log" ]; then mv -f "$log" "$log.old"; fi
+exec "$here/oriel" --log-file "$log" vr "$@"

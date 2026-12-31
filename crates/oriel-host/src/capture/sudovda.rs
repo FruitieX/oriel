@@ -54,9 +54,11 @@ const IOCTL_GET_PROTOCOL_VERSION: u32 = 0x22_23FC;
 
 /// {e5bcc234-1e0c-418a-a0d4-ef8b7501414d}
 const INTERFACE: GUID = GUID::from_u128(0xe5bcc234_1e0c_418a_a0d4_ef8b7501414d);
-/// The monitor oriel adds; a fixed id lets Windows remember where the user
-/// placed it.
-const MONITOR: GUID = GUID::from_u128(0x6f72_6965_6c00_4dee_8a3e_9b2c11d0e5a1);
+/// The monitors oriel adds, by number; fixed ids let Windows remember where
+/// the user placed them.
+fn monitor_id(number: u32) -> GUID {
+    GUID::from_u128(0x6f72_6965_6c00_4dee_8a3e_9b2c_11d0_e5a1 + number as u128)
+}
 
 #[repr(C)]
 struct AddParams {
@@ -225,14 +227,15 @@ pub fn available() -> bool {
     driver().is_ok()
 }
 
-/// A session streams the virtual monitor already.
+/// A session streams the first virtual monitor already.
 pub fn in_use() -> bool {
-    STATE.lock().monitor().is_some()
+    state(0).monitor().is_some()
 }
 
 /// A virtual monitor; removed when dropped.
 pub struct VirtualMonitor {
     driver: Arc<Driver>,
+    number: u32,
     /// The mode it is in. Not public: claims change it in place.
     mode: Mutex<VirtualMode>,
     /// None when adding it again failed; `acquire` then retries.
@@ -274,7 +277,7 @@ impl VirtualMonitor {
         self.generation.fetch_add(1, Ordering::Release);
         let old = attached.take();
         // Already gone when adding it failed before.
-        if let Err(e) = remove(&self.driver) {
+        if let Err(e) = remove(&self.driver, self.number) {
             tracing::debug!("{e:#}");
         }
         // Windows detaches it a moment later; until then the new one could
@@ -287,21 +290,21 @@ impl VirtualMonitor {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        *attached = Some(add(&self.driver, mode)?);
+        *attached = Some(add(&self.driver, mode, self.number)?);
         *self.mode.lock() = mode;
         Ok(())
     }
 }
 
-fn remove(driver: &Driver) -> Result<()> {
+fn remove(driver: &Driver, number: u32) -> Result<()> {
     driver
-        .ioctl::<_, ()>(IOCTL_REMOVE, Some(&MONITOR), None)
+        .ioctl::<_, ()>(IOCTL_REMOVE, Some(&monitor_id(number)), None)
         .context("remove the virtual monitor")
 }
 
 impl Drop for VirtualMonitor {
     fn drop(&mut self) {
-        if let Err(e) = remove(&self.driver) {
+        if let Err(e) = remove(&self.driver, self.number) {
             tracing::warn!("{e:#}");
         } else {
             tracing::info!("removed the virtual monitor");
@@ -309,7 +312,9 @@ impl Drop for VirtualMonitor {
     }
 }
 
-/// The host's one virtual monitor and the modes sessions asked it for.
+/// A virtual monitor and the modes sessions asked it for. The host has one
+/// of each number: 0 for sessions that stream one display, the others for
+/// those that stream more.
 struct State {
     monitor: Option<Weak<VirtualMonitor>>,
     /// Oldest first; the newest one is in force. A session that streams
@@ -318,11 +323,17 @@ struct State {
     next_claim: u64,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    monitor: None,
-    claims: Vec::new(),
-    next_claim: 0,
-});
+static STATES: [Mutex<State>; oriel_proto::MAX_SURFACES as usize] = [const {
+    Mutex::new(State {
+        monitor: None,
+        claims: Vec::new(),
+        next_claim: 0,
+    })
+}; _];
+
+fn state(number: u32) -> parking_lot::MutexGuard<'static, State> {
+    STATES[number as usize % STATES.len()].lock()
+}
 
 impl State {
     fn monitor(&self) -> Option<Arc<VirtualMonitor>> {
@@ -347,23 +358,26 @@ impl State {
 /// A session's wish for the virtual monitor's mode. The newest one is in
 /// force; dropping it hands the monitor back to the one before, like a
 /// physical display's mode claims.
-pub struct Claim(u64);
+pub struct Claim {
+    number: u32,
+    id: u64,
+}
 
 impl Claim {
     /// Ask for another mode; this claim becomes the newest.
     pub fn set(&mut self, mode: VirtualMode) {
-        let mut state = STATE.lock();
-        state.claims.retain(|(id, _)| *id != self.0);
-        state.claims.push((self.0, mode));
+        let mut state = state(self.number);
+        state.claims.retain(|(id, _)| *id != self.id);
+        state.claims.push((self.id, mode));
         state.apply();
     }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let mut state = STATE.lock();
-        let newest = state.claims.last().is_some_and(|(id, _)| *id == self.0);
-        state.claims.retain(|(id, _)| *id != self.0);
+        let mut state = state(self.number);
+        let newest = state.claims.last().is_some_and(|(id, _)| *id == self.id);
+        state.claims.retain(|(id, _)| *id != self.id);
         if newest {
             state.apply();
         }
@@ -373,8 +387,8 @@ impl Drop for Claim {
 /// Claim the virtual monitor's mode. Without `resize` only a session that
 /// will create the monitor claims it; one that finds it in use streams it
 /// as it is (`None`).
-pub fn claim(mode: VirtualMode, resize: bool) -> Option<Claim> {
-    let mut state = STATE.lock();
+pub fn claim(mode: VirtualMode, number: u32, resize: bool) -> Option<Claim> {
+    let mut state = state(number);
     if !resize && state.monitor().is_some() {
         return None;
     }
@@ -382,15 +396,15 @@ pub fn claim(mode: VirtualMode, resize: bool) -> Option<Claim> {
     state.next_claim += 1;
     state.claims.push((id, mode));
     state.apply();
-    Some(Claim(id))
+    Some(Claim { number, id })
 }
 
 /// The host's virtual monitor, created if there is none: in the newest
 /// claim's mode, or `mode` without one. Sessions share it (another client
 /// may be streaming it already), and an existing monitor keeps its mode:
 /// only claims resize it, never a capturer that reopens.
-pub fn acquire(mode: VirtualMode) -> Result<Arc<VirtualMonitor>> {
-    let mut state = STATE.lock();
+pub fn acquire(mode: VirtualMode, number: u32) -> Result<Arc<VirtualMonitor>> {
+    let mut state = state(number);
     if let Some(m) = state.monitor() {
         if m.device_name().is_none() {
             m.resize(state.claims.last().map_or(mode, |&(_, m)| m))?;
@@ -407,9 +421,10 @@ pub fn acquire(mode: VirtualMode) -> Result<Arc<VirtualMonitor>> {
     }
     let mode = state.claims.last().map_or(mode, |&(_, m)| m);
     let driver = driver()?;
-    let attached = add(&driver, mode)?;
+    let attached = add(&driver, mode, number)?;
     let monitor = Arc::new(VirtualMonitor {
         driver,
+        number,
         mode: Mutex::new(mode),
         attached: Mutex::new(Some(attached)),
         generation: AtomicU32::new(0),
@@ -419,17 +434,22 @@ pub fn acquire(mode: VirtualMode) -> Result<Arc<VirtualMonitor>> {
 }
 
 /// Add the monitor and wait for Windows to attach it.
-fn add(driver: &Driver, mode: VirtualMode) -> Result<Attached> {
+fn add(driver: &Driver, mode: VirtualMode, number: u32) -> Result<Attached> {
     let mut params = AddParams {
         width: mode.width,
         height: mode.height,
         refresh_rate: mode.refresh_hz,
-        monitor: MONITOR,
+        monitor: monitor_id(number),
         device_name: [0; 14],
         serial: [0; 14],
     };
     params.device_name[..5].copy_from_slice(b"oriel");
     params.serial[..5].copy_from_slice(b"oriel");
+    if number > 0 {
+        let digit = b'1' + number as u8;
+        params.device_name[5..7].copy_from_slice(&[b' ', digit]);
+        params.serial[5] = digit;
+    }
     let mut out = AddOut::default();
     driver
         .ioctl(IOCTL_ADD, Some(&params), Some(&mut out))

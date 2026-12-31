@@ -88,7 +88,7 @@ impl PipeWireCapturer {
     pub fn open(target: super::Target) -> Result<Self> {
         let session = GnomeSession::shared(target)?;
         let mode = match target {
-            super::Target::Virtual(mode) => Some(mode),
+            super::Target::Virtual(mode, _) => Some(mode),
             super::Target::Display(_) => None,
         };
         let shared: Shared = Default::default();

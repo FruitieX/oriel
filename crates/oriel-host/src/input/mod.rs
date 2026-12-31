@@ -33,8 +33,8 @@ pub trait Injector {
 struct TestInjector(TestState);
 
 impl Injector for TestInjector {
-    fn inject(&mut self, event: InputEvent, _geometry: Geometry) -> Result<()> {
-        self.0.lock().apply(event);
+    fn inject(&mut self, event: InputEvent, geometry: Geometry) -> Result<()> {
+        self.0.lock().apply(event, geometry);
         Ok(())
     }
 }

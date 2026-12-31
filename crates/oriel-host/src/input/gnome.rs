@@ -18,7 +18,9 @@ const BTN_MIDDLE: i32 = 0x112;
 const BTN_SIDE: i32 = 0x113;
 const BTN_EXTRA: i32 = 0x114;
 
-/// Injects into the session the capturer runs (see [`GnomeSession::current`]).
+/// Injects into the session that shows the surface (see
+/// [`Geometry::session`]). Buttons and keys come with the main surface's, so
+/// each press and its release go through the same session.
 pub struct GnomeInjector {
     keys: HashSet<u32>,
     buttons: HashSet<i32>,
@@ -35,16 +37,15 @@ impl GnomeInjector {
     }
 }
 
-/// Input goes to whichever session runs now (the display may have
-/// changed since this injector was made).
-fn input(cmd: InputCmd) {
-    if let Some(session) = GnomeSession::current() {
-        session.input(cmd);
-    }
-}
-
 impl Injector for GnomeInjector {
-    fn inject(&mut self, event: InputEvent, _geometry: Geometry) -> Result<()> {
+    fn inject(&mut self, event: InputEvent, geometry: Geometry) -> Result<()> {
+        // Looked up each time: the display may have changed.
+        let session = GnomeSession::with_node(geometry.session);
+        let input = |cmd| {
+            if let Some(session) = &session {
+                session.input(cmd);
+            }
+        };
         match event {
             // Coordinates are in stream (surface) pixels already.
             InputEvent::MouseMove { x, y, .. } => input(InputCmd::MoveAbsolute(x as f64, y as f64)),

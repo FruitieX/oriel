@@ -440,6 +440,7 @@ mod tests {
             top: bounds.origin.y as i32,
             width,
             height,
+            session: 0,
         };
         let mut injector = EventInjector::new().unwrap();
         let scale = width as f64 / bounds.size.width;

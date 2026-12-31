@@ -47,6 +47,9 @@ the Windows service and the Android app in detail.
 - The Android app (`android/` and crates/oriel-android, Android 9+) is a
   client with touch controls and an on-screen keyboard, and can also share
   the phone's screen.
+- On the Steam Frame, `oriel vr` (crates/oriel-xr) shows up to four of a
+  computer's displays as screens in the room, used with a Bluetooth keyboard
+  and mouse. See [docs/steam-frame.md](docs/steam-frame.md).
 - The hub (crates/oriel-hub) is an optional server for logging devices in
   to an account and relaying connections that can't be made directly.
 
@@ -134,6 +137,7 @@ cargo build --release -p oriel          # Linux client and host
 ./scripts/build-windows.sh --release    # Windows build in dist/windows
 ./scripts/package-windows.sh            # Windows installer and portable ZIP in dist/
 ./scripts/package-macos.sh              # on a Mac: oriel.app and a ZIP in dist/
+nix develop .#frame --command scripts/build-frame.sh   # Steam Frame package in dist/
 nix build                               # Nix package
 nix build .#hub-container               # hub container image
 
