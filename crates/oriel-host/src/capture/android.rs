@@ -48,6 +48,7 @@ impl Capturer for ScreenShare {
             top: 0,
             width: self.size.0,
             height: self.size.1,
+            session: 0,
         }
     }
 

@@ -15,6 +15,7 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::CGSize;
+use objc2_core_graphics::CGDisplayCopyDisplayMode;
 use objc2_foundation::{NSArray, NSString};
 use oriel_proto::VirtualMode;
 
@@ -50,7 +51,8 @@ unsafe impl Send for VirtualDisplay {}
 unsafe impl Sync for VirtualDisplay {}
 
 impl VirtualDisplay {
-    pub fn new(mode: VirtualMode) -> Result<Self> {
+    /// `number` tells the displays of one session apart.
+    pub fn new(mode: VirtualMode, number: u32) -> Result<Self> {
         let (w, h) = (mode.width, mode.height);
         let retina = w * h >= RETINA_PIXELS;
         let density = if retina { 2 } else { 1 };
@@ -59,7 +61,11 @@ impl VirtualDisplay {
         unsafe {
             let descriptor: Retained<AnyObject> =
                 msg_send![class(c"CGVirtualDisplayDescriptor")?, new];
-            let name = NSString::from_str("oriel");
+            let name = match number {
+                0 => "oriel".to_string(),
+                n => format!("oriel {}", n + 1),
+            };
+            let name = NSString::from_str(&name);
             let _: () = msg_send![&*descriptor, setName: &*name];
             let _: () = msg_send![&*descriptor, setMaxPixelsWide: w];
             let _: () = msg_send![&*descriptor, setMaxPixelsHigh: h];
@@ -71,9 +77,9 @@ impl VirtualDisplay {
             };
             let _: () = msg_send![&*descriptor, setSizeInMillimeters: size];
             // Fixed, so macOS remembers where the user arranged it.
-            let _: () = msg_send![&*descriptor, setVendorID: 0x6f72u32];
+            let _: () = msg_send![&*descriptor, setVendorID: mac::VIRTUAL_VENDOR];
             let _: () = msg_send![&*descriptor, setProductID: 0x6965u32];
-            let _: () = msg_send![&*descriptor, setSerialNum: 1u32];
+            let _: () = msg_send![&*descriptor, setSerialNum: 1 + number];
             let queue = DispatchQueue::new("org.fruitiex.oriel.display", DispatchQueueAttr::SERIAL);
             let queue = &*(&raw const *queue).cast::<AnyObject>();
             if msg_send![&*descriptor, respondsToSelector: sel!(setDispatchQueue:)] {
@@ -100,27 +106,45 @@ impl VirtualDisplay {
                 bail!("macOS refused a virtual display of {w}×{h}");
             }
             let id: u32 = msg_send![&*display, displayID];
+            mac::VIRTUAL_SIZES.lock().push((id, (w, h)));
             let display = Self {
                 _display: display,
                 id,
             };
             // It joins the desktop a moment later, if the displays are not
-            // asleep (the lid is closed), and has a mode a moment after that.
+            // asleep (the lid is closed), and has a mode a moment after that:
+            // or never, where `mac::layout` does without.
             mac::wake_displays();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !mac::displays().contains(&id) || mac::layout(id).is_err() {
-                if Instant::now() > deadline {
-                    bail!("the virtual display did not appear");
+            let started = Instant::now();
+            let mut seen: Option<Instant> = None;
+            while CGDisplayCopyDisplayMode(id).is_none() || mac::layout(id).is_err() {
+                if mac::layout(id).is_ok()
+                    && seen.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1)
+                {
+                    break;
+                }
+                if started.elapsed() > Duration::from_secs(5) {
+                    bail!(
+                        "the virtual display did not appear (displays: {})",
+                        mac::describe_displays()
+                    );
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             tracing::info!(?mode, id, retina, "created a virtual display");
+            tracing::debug!("displays: {}", mac::describe_displays());
             Ok(display)
         }
     }
 
     pub fn id(&self) -> u32 {
         self.id
+    }
+}
+
+impl Drop for VirtualDisplay {
+    fn drop(&mut self) {
+        mac::VIRTUAL_SIZES.lock().retain(|(id, _)| *id != self.id);
     }
 }
 

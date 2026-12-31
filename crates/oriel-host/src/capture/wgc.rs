@@ -159,6 +159,7 @@ impl Capturer for WgcCapturer {
             top: r.top,
             width: self.size.0,
             height: self.size.1,
+            session: 0,
         }
     }
 
