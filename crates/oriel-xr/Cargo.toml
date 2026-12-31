@@ -27,5 +27,5 @@ ash = { version = "=0.38.0", default-features = false, features = ["std", "loade
 evdev = "=0.13.2"
 libc = "=0.2.192"
 libloading = "=0.9.1"
-glam = "=0.31.0"
+glam = "=0.34.4"
 openxr = { version = "=0.22.0", default-features = false }
