@@ -211,6 +211,12 @@ Read [docs/architecture.md](docs/architecture.md) first.
 
 ## Conventions
 
+- Work directly on `main`: commit and push there, without feature branches
+  or pull requests. Pull request CI does not run then, so run the checks
+  first: format, Clippy and tests, and `scripts/build-windows.sh --check` for
+  shared or Windows code. A push that touches the apps publishes a release
+  (`release.yml`). For macOS code, run `macos.yml` by hand on `main` after
+  the push.
 - UI: dialogs and the session menu use `theme.rs` (palette, frame,
   title bar with ✕, tab pills); settings are rows in `settings_ui.rs`, one
   panel for the defaults, a host's overrides and the live session. Add a
