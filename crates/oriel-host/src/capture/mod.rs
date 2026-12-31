@@ -175,6 +175,17 @@ pub fn set_mirror(source: SourceKind, on: bool) {
     let _ = (source, on);
 }
 
+/// Show text and windows on the virtual monitors at `percent` of their
+/// normal size (`None`: as the system recommends), now and when one is
+/// added. Windows only: macOS makes large ones Retina displays by itself.
+pub fn set_scale(source: SourceKind, percent: Option<u32>) {
+    #[cfg(windows)]
+    if source == SourceKind::Auto {
+        sudovda::set_scale(percent);
+    }
+    let _ = (source, percent);
+}
+
 /// A session's claim on the extra display's mode (see `claim_virtual`).
 /// Windows keeps one virtual monitor of each number for all sessions: the
 /// newest claim sets its mode, and dropping a claim gives it back to the one

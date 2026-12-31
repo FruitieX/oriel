@@ -12,7 +12,7 @@ use crate::{
 
 pub const AUTO_CODECS: [Codec; 3] = [Codec::PyroWave, Codec::Hevc, Codec::H264];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientConfig {
     /// Opens the menu and releases keyboard and mouse.
@@ -60,15 +60,19 @@ pub struct ClientConfig {
     pub key_row_always: bool,
     /// Multiplier for horizontal and vertical scroll input.
     pub scroll_speed: f32,
-    /// Scroll the other way round.
-    pub invert_scroll: bool,
+    /// Scroll the other way round, sideways and up and down.
+    pub invert_scroll_x: bool,
+    pub invert_scroll_y: bool,
+    /// Both of these, as older versions saved it (see `ClientConfig::parse`).
+    #[serde(skip_serializing)]
+    invert_scroll: Option<bool>,
     pub audio: bool,
     /// Opus bitrate of the host's sound, in kbit/s.
     pub audio_kbps: u32,
     /// Mute the host's own speakers while connected (Windows hosts).
     pub mute_host: bool,
     pub fullscreen: bool,
-    pub show_stats: bool,
+    pub show_stats: StatsView,
     /// Share this computer when oriel starts.
     pub share: bool,
     /// Start oriel when the user logs in (mirrors the OS's autostart
@@ -133,7 +137,10 @@ pub struct HostPrefs {
     pub key_row: Option<String>,
     pub key_row_always: Option<bool>,
     pub scroll_speed: Option<f32>,
-    pub invert_scroll: Option<bool>,
+    pub invert_scroll_x: Option<bool>,
+    pub invert_scroll_y: Option<bool>,
+    #[serde(skip_serializing)]
+    invert_scroll: Option<bool>,
     pub gamepads: Option<bool>,
     pub audio: Option<bool>,
     pub audio_kbps: Option<u32>,
@@ -143,7 +150,7 @@ pub struct HostPrefs {
     pub microphone: Option<bool>,
     /// Input device ("" for the default one).
     pub microphone_device: Option<String>,
-    pub show_stats: Option<bool>,
+    pub show_stats: Option<StatsView>,
     pub menu_button: Option<String>,
     pub warnings: Option<String>,
     // Only meaningful per host:
@@ -154,6 +161,9 @@ pub struct HostPrefs {
     pub audio_device: Option<String>,
     /// Use this window as an extra display of the host, "WIDTHxHEIGHT@HZ".
     pub virtual_display: Option<String>,
+    /// How large text is on the extra display: a key of [`TEXT_SIZES`] or a
+    /// percentage; unset is "client".
+    pub text_size: Option<String>,
     /// Have the host's own displays mirror the extra display (macOS hosts),
     /// so its open windows are on it.
     pub mirror_display: Option<bool>,
@@ -225,7 +235,8 @@ pub struct Effective {
     /// Multiplier for horizontal and vertical scroll input.
     pub scroll_speed: f32,
     /// Scroll the other way round.
-    pub invert_scroll: bool,
+    pub invert_scroll_x: bool,
+    pub invert_scroll_y: bool,
     pub gamepads: bool,
     pub audio: bool,
     pub audio_kbps: u32,
@@ -233,7 +244,7 @@ pub struct Effective {
     pub playback_device: Option<String>,
     pub microphone: bool,
     pub microphone_device: Option<String>,
-    pub show_stats: bool,
+    pub show_stats: StatsView,
     pub menu_button: String,
     pub warnings: String,
     /// The scale is that of an unknown screen: see
@@ -241,6 +252,7 @@ pub struct Effective {
     pub resolution: Resolution,
     pub audio_device: Option<String>,
     pub virtual_display: Option<oriel_proto::VirtualMode>,
+    pub text_size: TextSize,
     pub mirror_display: bool,
     /// No picture or sound (see [`HostPrefs::input_only`]): the fields
     /// above that would ask for them are off, and the mouse is captured.
@@ -388,6 +400,121 @@ pub fn codec_choice(key: &str) -> (Vec<Codec>, bool) {
     }
 }
 
+/// How large text and windows are on a host's extra display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextSize {
+    /// As large as on this computer's screen.
+    Client,
+    /// Whatever the host has set.
+    Host,
+    Percent(u32),
+}
+
+/// The choices offered, besides those of Windows.
+pub const TEXT_SIZES: [(&str, &str); 9] = [
+    ("client", "Like this screen"),
+    ("host", "Host's own"),
+    ("100", "100 %"),
+    ("125", "125 %"),
+    ("150", "150 %"),
+    ("175", "175 %"),
+    ("200", "200 %"),
+    ("250", "250 %"),
+    ("300", "300 %"),
+];
+
+impl TextSize {
+    pub fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("host") => Self::Host,
+            Some(s) => s.parse().map_or(Self::Client, Self::Percent),
+            None => Self::Client,
+        }
+    }
+
+    /// What to ask the host for (see `ClientMsg::SetScale`), if anything:
+    /// `shown` is the width of its picture, on a screen `screen` wide whose
+    /// own scale is `scale`. A picture smaller than the screen is enlarged,
+    /// and the text in it.
+    pub fn percent(self, shown: u32, screen: u32, scale: f64) -> Option<Option<u32>> {
+        match self {
+            Self::Host => None,
+            Self::Percent(p) => Some(Some(p)),
+            // A phone's scale leaves no room for a desktop.
+            Self::Client if cfg!(target_os = "android") => Some(None),
+            Self::Client => {
+                let enlarged = f64::from(screen.max(1)) / f64::from(shown.max(1));
+                Some(Some((scale / enlarged * 100.0).round().max(100.0) as u32))
+            }
+        }
+    }
+}
+
+/// The statistics shown over the picture.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StatsView {
+    #[default]
+    Off,
+    /// Frame rate, latency and bitrate.
+    Mini,
+    Full,
+}
+
+impl StatsView {
+    pub const ALL: [(StatsView, &str); 3] = [
+        (StatsView::Off, "Off"),
+        (StatsView::Mini, "Mini"),
+        (StatsView::Full, "Full"),
+    ];
+
+    /// What the shortcut switches to.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Mini,
+            Self::Mini => Self::Full,
+            Self::Full => Self::Off,
+        }
+    }
+}
+
+// In the config, off and full are `false` and `true`: all there was before
+// the mini view, and what older versions still read.
+impl Serialize for StatsView {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => s.serialize_bool(false),
+            Self::Mini => s.serialize_str("mini"),
+            Self::Full => s.serialize_bool(true),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StatsView {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            On(bool),
+            View(String),
+        }
+        Ok(match Stored::deserialize(d)? {
+            Stored::On(true) => Self::Full,
+            Stored::On(false) => Self::Off,
+            Stored::View(v) => match v.as_str() {
+                "off" => Self::Off,
+                "mini" => Self::Mini,
+                "full" => Self::Full,
+                _ => {
+                    return Err(serde::de::Error::unknown_variant(
+                        &v,
+                        &["off", "mini", "full"],
+                    ));
+                }
+            },
+        })
+    }
+}
+
 /// One of this computer's screens.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
@@ -491,13 +618,15 @@ impl Default for ClientConfig {
             key_row: crate::keymap::DEFAULT_KEY_ROW.into(),
             key_row_always: false,
             scroll_speed: 1.0,
-            invert_scroll: false,
+            invert_scroll_x: false,
+            invert_scroll_y: false,
+            invert_scroll: None,
             audio: true,
             // Transparent for music; Opus allows 6–510.
             audio_kbps: 128,
             mute_host: false,
             fullscreen: false,
-            show_stats: false,
+            show_stats: StatsView::Off,
             share: false,
             autostart: false,
             start_hidden: true,
@@ -573,7 +702,8 @@ impl ClientConfig {
                     1.0
                 }
             },
-            invert_scroll: h.invert_scroll.unwrap_or(self.invert_scroll),
+            invert_scroll_x: h.invert_scroll_x.unwrap_or(self.invert_scroll_x),
+            invert_scroll_y: h.invert_scroll_y.unwrap_or(self.invert_scroll_y),
             gamepads: h.gamepads.unwrap_or(self.gamepads),
             audio: h.audio.unwrap_or(self.audio) && !input_only,
             audio_kbps: h.audio_kbps.unwrap_or(self.audio_kbps),
@@ -594,6 +724,7 @@ impl ClientConfig {
                 .as_deref()
                 .and_then(parse_virtual_mode)
                 .filter(|_| !input_only),
+            text_size: TextSize::parse(h.text_size.as_deref()),
             mirror_display: h.mirror_display.unwrap_or(false) && !input_only,
             input_only,
         }
@@ -662,13 +793,39 @@ impl ClientConfig {
         Ok(())
     }
 
+    /// Save what differs from `base` (as last read or saved), leaving
+    /// alone what others changed in the file since: several viewers, the
+    /// start window and `oriel connect` can all be open.
+    pub fn save_changes(&self, base: &Self, paths: &Paths) -> Result<()> {
+        let mut current = toml::Table::try_from(Self::load(paths)?)?;
+        merge(
+            &toml::Table::try_from(base)?,
+            &toml::Table::try_from(self)?,
+            &mut current,
+        );
+        toml::Value::Table(current).try_into::<Self>()?.save(paths)
+    }
+
     pub fn load(paths: &Paths) -> Result<Self> {
         let path = Self::path(paths);
         match std::fs::read_to_string(&path) {
-            Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", path.display())),
+            Ok(s) => Self::parse(&s).with_context(|| format!("parse {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
         }
+    }
+
+    fn parse(text: &str) -> Result<Self, toml::de::Error> {
+        let mut config: Self = toml::from_str(text)?;
+        if let Some(on) = config.invert_scroll.take() {
+            (config.invert_scroll_x, config.invert_scroll_y) = (on, on);
+        }
+        for h in config.hosts.values_mut() {
+            if let Some(on) = h.invert_scroll.take() {
+                (h.invert_scroll_x, h.invert_scroll_y) = (Some(on), Some(on));
+            }
+        }
+        Ok(config)
     }
 
     /// The codec preference list and whether automatic switching is on.
@@ -711,6 +868,34 @@ impl ClientConfig {
             "captured" => MouseMode::Relative,
             other => bail!("unknown mouse mode {other:?} in client.toml"),
         })
+    }
+}
+
+/// Make the changes from `base` to `new` in `current`.
+fn merge(base: &toml::Table, new: &toml::Table, current: &mut toml::Table) {
+    use toml::Value::Table;
+    for (key, value) in new {
+        match (base.get(key), value) {
+            (Some(old), value) if old == value => {}
+            (old, Table(value)) => {
+                let empty = toml::Table::new();
+                let old = old.and_then(|o| o.as_table()).unwrap_or(&empty);
+                let entry = current
+                    .entry(key.clone())
+                    .or_insert_with(|| Table(toml::Table::new()));
+                if let Table(entry) = entry {
+                    merge(old, value, entry);
+                } else {
+                    *entry = Table(value.clone());
+                }
+            }
+            (_, value) => {
+                current.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    for key in base.keys().filter(|k| !new.contains_key(*k)) {
+        current.remove(key);
     }
 }
 
@@ -858,13 +1043,84 @@ mod tests {
 
     #[test]
     fn invert_scroll_defaults_and_overrides() {
-        let mut c: ClientConfig = toml::from_str("").unwrap();
-        assert!(!c.effective(Some("pc")).invert_scroll);
-        c.invert_scroll = true;
-        c.host_mut("pc").invert_scroll = Some(false);
-        let c: ClientConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
-        assert!(!c.effective(Some("pc")).invert_scroll);
-        assert!(c.effective(Some("other")).invert_scroll);
+        let both = |c: &ClientConfig, host| {
+            let e = c.effective(Some(host));
+            (e.invert_scroll_x, e.invert_scroll_y)
+        };
+        let mut c = ClientConfig::parse("").unwrap();
+        assert_eq!(both(&c, "pc"), (false, false));
+        c.invert_scroll_y = true;
+        c.host_mut("pc").invert_scroll_x = Some(true);
+        let c = ClientConfig::parse(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(both(&c, "pc"), (true, true));
+        assert_eq!(both(&c, "other"), (false, true));
+        // From when one setting was for both.
+        let old = "invert_scroll = true\n[hosts.pc]\ninvert_scroll = false";
+        let c = ClientConfig::parse(old).unwrap();
+        let c = ClientConfig::parse(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(both(&c, "pc"), (false, false));
+        assert_eq!(both(&c, "other"), (true, true));
+    }
+
+    #[test]
+    fn saving_keeps_what_others_changed() {
+        let dir = std::env::temp_dir().join(format!("oriel-config-{}", std::process::id()));
+        let paths = Paths {
+            config_dir: dir.clone(),
+        };
+        let mut base = ClientConfig::default();
+        base.host_mut("a").max_fps = Some(60);
+        base.host_mut("gone").max_fps = Some(30);
+        base.save(&paths).unwrap();
+        // Two windows, both with what was there at the start.
+        let (mut one, mut two) = (base.clone(), base.clone());
+        one.host_mut("a").fullscreen = Some(true);
+        one.hosts.remove("gone");
+        one.menu_button_scale = 2.0;
+        one.save_changes(&base, &paths).unwrap();
+        two.host_mut("a").max_fps = None;
+        two.host_mut("b").show_stats = Some(StatsView::Mini);
+        two.save_changes(&base, &paths).unwrap();
+        let saved = ClientConfig::load(&paths).unwrap();
+        assert_eq!(saved.hosts["a"].fullscreen, Some(true));
+        assert_eq!(saved.hosts["a"].max_fps, None);
+        assert_eq!(saved.hosts["b"].show_stats, Some(StatsView::Mini));
+        assert!(!saved.hosts.contains_key("gone"));
+        assert_eq!(saved.menu_button_scale, 2.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn text_is_as_large_as_on_the_client() {
+        let c = ClientConfig::parse("").unwrap();
+        let like = c.effective(Some("pc")).text_size;
+        assert_eq!(like, TextSize::Client);
+        // A laptop at 200 %, at its own resolution and at half of it.
+        assert_eq!(like.percent(2880, 2880, 2.0), Some(Some(200)));
+        assert_eq!(like.percent(1440, 2880, 2.0), Some(Some(100)));
+        assert_eq!(like.percent(2160, 2880, 2.0), Some(Some(150)));
+        assert_eq!(like.percent(960, 2880, 2.0), Some(Some(100)));
+        let c = ClientConfig::parse("[hosts.pc]\ntext_size = \"125\"").unwrap();
+        assert_eq!(
+            c.effective(Some("pc")).text_size.percent(1440, 2880, 2.0),
+            Some(Some(125))
+        );
+        let host = TextSize::parse(Some("host"));
+        assert_eq!(host.percent(1440, 2880, 2.0), None);
+    }
+
+    #[test]
+    fn statistics_views() {
+        let mut c: ClientConfig =
+            toml::from_str("show_stats = true\n[hosts.pc]\nshow_stats = false").unwrap();
+        assert_eq!(c.effective(None).show_stats, StatsView::Full);
+        assert_eq!(c.effective(Some("pc")).show_stats, StatsView::Off);
+        for (view, _) in StatsView::ALL {
+            c.host_mut("pc").show_stats = Some(view);
+            c = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+            assert_eq!(c.effective(Some("pc")).show_stats, view);
+        }
+        assert!(toml::from_str::<ClientConfig>("show_stats = \"huge\"").is_err());
     }
 
     #[test]

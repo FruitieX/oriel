@@ -116,6 +116,10 @@ impl RawMouse {
 
 impl Drop for RawMouse {
     fn drop(&mut self) {
+        // Another viewer's may be attached by now.
+        if !self.state.enabled.get() {
+            return;
+        }
         // SAFETY: as in `set_enabled`; a null handler removes ours.
         unsafe {
             for mouse in GCMouse::mice().iter() {

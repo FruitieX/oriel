@@ -1,7 +1,8 @@
 //! The start window: a tile per paired host (click to connect, right-click
 //! for per-host options), sharing this computer, and dialogs for pairing and
-//! settings. Connections run in their own viewer window; when one ends the
-//! launcher comes back (a lost connection is made again in the viewer).
+//! settings. Each connection has its own viewer window (see `shell`); when
+//! the last one ends the start window comes back (a lost connection is made
+//! again in the viewer).
 
 use std::{
     sync::Arc,
@@ -14,24 +15,27 @@ use parking_lot::Mutex;
 use winit::{
     application::ApplicationHandler,
     event::{StartCause, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, EventLoop},
     platform::run_on_demand::EventLoopExtRunOnDemand,
     window::{Icon, Window, WindowId},
 };
 
 use crate::{
-    ViewerOptions,
-    app::{self, ViewerExit},
+    ViewerOptions, app,
     config::ClientConfig,
     connection::{self, Connected, Reach},
     render::Renderer,
-    session::UiEvent,
+    session::{AppEvent, UiEvent},
     settings_ui::LiveAction,
     theme::{
         AMBER, BG, BLUE, CARD, CARD_HOVER, DEEP_BLUE, GREEN, MUTED, dialog_frame, paint_logo,
         primary_button, section_title, style,
     },
 };
+
+mod shell;
+use shell::Shell;
+pub(crate) use shell::goodbye;
 
 /// A client connected to this computer's host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,10 +91,11 @@ pub trait HostControl {
 pub struct GuiOptions {
     /// Connect to this host right away.
     pub connect: Option<String>,
-    /// Use these settings for every connection instead of the saved ones
-    /// (`oriel connect` with flags).
+    /// Use these settings for connections to their host instead of the
+    /// saved ones (`oriel connect` with flags).
     pub viewer: Option<ViewerOptions>,
-    /// Quit when the first viewer window is closed (`oriel connect`).
+    /// Quit when the last viewer window is closed, unless the start window
+    /// is open (`oriel connect`).
     pub quit_with_viewer: bool,
     /// Keep running in the tray when the window is closed (Windows).
     pub tray: bool,
@@ -158,7 +163,7 @@ pub fn run(
     host: Option<Box<dyn HostControl>>,
     options: GuiOptions,
 ) -> Result<()> {
-    let mut builder = EventLoop::<UiEvent>::with_user_event();
+    let mut builder = EventLoop::<AppEvent>::with_user_event();
     #[cfg(target_os = "android")]
     {
         use winit::platform::android::EventLoopBuilderExtAndroid;
@@ -190,14 +195,18 @@ pub fn run(
         start_minimized: options.start_minimized,
         log_path: options.log_path.clone(),
         quit_flag: options.quit_flag.clone(),
-        quit: false,
         tray_updated: Instant::now(),
         hub: crate::hub::HubState::new(
             paths.clone(),
             host.as_ref().and_then(|h| h.shared_hub_login()),
         ),
         update: crate::update::UpdateState::new(),
+        config_base: config.clone(),
         config,
+        saved: false,
+        wake_at: None,
+        open: Vec::new(),
+        connect_after: None,
         paths,
         host,
         rt: Arc::new(rt),
@@ -224,7 +233,10 @@ pub fn run(
     };
     let proxy = std::sync::Mutex::new(event_loop.create_proxy());
     let wake: crate::hub::Wake = Arc::new(move || {
-        let _ = proxy.lock().unwrap().send_event(UiEvent::Refresh);
+        let _ = proxy.lock().unwrap().send_event(AppEvent {
+            viewer: None,
+            event: UiEvent::Refresh,
+        });
     });
     launcher.hub.set_wake(wake.clone());
     launcher.update.set_wake(wake.clone());
@@ -260,57 +272,13 @@ pub fn run(
     if let Some(target) = &options.connect {
         launcher.connect_to = Some(target.clone());
     }
-    let mut first_viewer = true;
-
-    loop {
-        launcher.result = None;
-        event_loop.run_app_on_demand(&mut launcher)?;
-        let Some(LauncherResult::Connected(connected, viewer_options, prepared)) =
-            launcher.result.take()
-        else {
-            if launcher.quit || !launcher.has_tray {
-                break;
-            }
-            continue;
-        };
-        launcher.window_wanted = true;
-        let target = viewer_options.target.clone();
-        let exit = app::run(
-            &mut event_loop,
-            &launcher.rt,
-            &launcher.paths,
-            connected,
-            *viewer_options,
-            prepared,
-        )?;
-        tracing::info!(?exit, "viewer ended");
-        // The session saves the settings changed in its menu.
-        launcher.config =
-            ClientConfig::load(&launcher.paths).unwrap_or_else(|_| launcher.config.clone());
-        let quit = options.quit_with_viewer && first_viewer && !launcher.has_tray;
-        // A reconnect continues the same viewer.
-        first_viewer &= matches!(exit, ViewerExit::Reconnect(_));
-        match exit {
-            ViewerExit::Closed if quit => break,
-            ViewerExit::Closed | ViewerExit::Back => {
-                if quit {
-                    break;
-                }
-                launcher.status.clear();
-            }
-            ViewerExit::Reconnect(o) => {
-                launcher.next_viewer = Some(*o);
-                launcher.status.clear();
-                launcher.connect_to = Some(target);
-            }
-            ViewerExit::Lost { reason } => {
-                launcher.status = format!("Disconnected from {target}: {reason}");
-                if quit {
-                    break;
-                }
-            }
-        }
-    }
+    let mut shell = Shell::new(
+        launcher,
+        event_loop.create_proxy(),
+        options.quit_with_viewer,
+    );
+    event_loop.run_app_on_demand(&mut shell)?;
+    let mut launcher = shell.finish();
     if let Some(host) = &mut launcher.host
         && host.stops_with_app()
     {
@@ -377,11 +345,20 @@ struct Launcher {
     #[cfg_attr(not(windows), allow(dead_code))]
     log_path: Option<std::path::PathBuf>,
     quit_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
-    quit: bool,
     #[cfg_attr(not(windows), allow(dead_code))]
     tray_updated: Instant,
     paths: Paths,
     config: ClientConfig,
+    /// The settings as last read or saved.
+    config_base: ClientConfig,
+    /// Settings were saved since the app last looked.
+    saved: bool,
+    /// When to look again (see `about_to_wait`).
+    wake_at: Option<Instant>,
+    /// The hosts with an open viewer.
+    open: Vec<String>,
+    /// Wait for this before connecting: a session with the host closing.
+    connect_after: Option<tokio::task::JoinHandle<()>>,
     /// The optional hub account.
     hub: crate::hub::HubState,
     update: crate::update::UpdateState,
@@ -401,7 +378,8 @@ struct Launcher {
     /// Connect to this host next (see `start_connecting`).
     connect_to: Option<String>,
     connecting: Option<Connecting>,
-    /// Use these settings for every connection instead of the saved ones.
+    /// Use these settings for connections to their host instead of the
+    /// saved ones.
     viewer: Option<ViewerOptions>,
     /// Options for the next connection to their host, from a viewer that
     /// reconnects.
@@ -557,11 +535,16 @@ impl Launcher {
         let next = self.next_viewer.take().filter(|o| o.target == target);
         let mut options = match (next, &self.viewer) {
             (Some(o), _) => o,
-            (None, Some(v)) => ViewerOptions {
-                target: target.clone(),
-                ..v.clone()
-            },
-            (None, None) => {
+            (None, Some(v)) if v.target == target => {
+                let v = v.clone();
+                // Without flags these are the saved settings, which may
+                // change until the next connection.
+                if v.paths.is_some() {
+                    self.viewer = None;
+                }
+                v
+            }
+            (None, _) => {
                 ViewerOptions::from_config(&target, self.config.clone(), Some(self.paths.clone()))
             }
         };
@@ -570,7 +553,11 @@ impl Launcher {
         let (out, wake) = (pending.clone(), self.wake.clone());
         let (paths, settings) = (self.paths.clone(), options.settings.clone());
         let (t, times) = (target.clone(), timeline.clone());
+        let after = self.connect_after.take();
         self.rt.spawn(async move {
+            if let Some(after) = after {
+                let _ = after.await;
+            }
             let result = connection::connect(&paths, &t, Some(settings), times).await;
             *out.lock() = Some(result);
             wake();
@@ -580,11 +567,8 @@ impl Launcher {
             options: Box::new(options),
             pending,
             prepared: None,
-            // Android has one window, which this one uses until then. On a Mac
-            // winit takes the delegate off every open window when an event
-            // loop ends, and this one ends before the viewer's starts: the
-            // viewer would not hear of focus and so send no input.
-            prepare_tried: cfg!(any(target_os = "android", target_os = "macos")),
+            // Android has one window, which this one uses until then.
+            prepare_tried: cfg!(target_os = "android"),
             timeline,
         });
         if let Some((window, ..)) = &self.gfx {
@@ -611,9 +595,27 @@ impl Launcher {
     }
 
     fn save_config(&mut self) {
-        if let Err(e) = self.config.save(&self.paths) {
-            self.status = format!("Cannot save settings: {e:#}");
+        match self.config.save_changes(&self.config_base, &self.paths) {
+            Ok(()) => {
+                self.config_base = self.config.clone();
+                self.saved = true;
+            }
+            Err(e) => self.status = format!("Cannot save settings: {e:#}"),
         }
+    }
+
+    /// Take over settings a viewer saved.
+    fn reload_settings(&mut self) {
+        if let Ok(config) = ClientConfig::load(&self.paths) {
+            self.config_base = config.clone();
+            self.config = config;
+        }
+    }
+
+    /// Close the window; the app goes on.
+    fn hide(&mut self) {
+        self.gfx = None;
+        self.window_wanted = false;
     }
 
     fn apply(&mut self, action: Action) {
@@ -740,15 +742,19 @@ impl Launcher {
     fn set_sharing_preference(&mut self, share: bool) {
         if self.config.share != share {
             self.config.share = share;
-            let _ = self.config.save(&self.paths);
+            self.save_config();
         }
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     fn open_window(&mut self, event_loop: &ActiveEventLoop) {
         self.window_wanted = true;
+        // Wayland raises no open window, but shows a new one in front.
+        if cfg!(target_os = "linux") {
+            self.gfx = None;
+        }
         if let Some((window, ..)) = &self.gfx {
-            window.focus_window();
+            crate::raise(window);
             window.request_redraw();
         } else {
             self.create_window(event_loop);
@@ -809,6 +815,7 @@ impl Launcher {
             Some(renderer.device.limits().max_texture_dimension_2d as usize),
         );
         window.request_redraw();
+        self.occluded = false;
         self.gfx = Some((window, renderer, egui));
         self.opened = Instant::now();
     }
@@ -850,7 +857,6 @@ impl Launcher {
                     }
                 }
                 TrayAction::Quit => {
-                    self.quit = true;
                     event_loop.exit();
                 }
             }
@@ -877,7 +883,6 @@ impl Launcher {
                         self.status.clear();
                         self.result =
                             Some(LauncherResult::Connected(connected, c.options, c.prepared));
-                        event_loop.exit();
                         return;
                     }
                     Err(e) => {
@@ -914,7 +919,6 @@ impl Launcher {
         }
         if self.update.poll(self.config.check_updates, &rt) {
             tracing::info!("the installer is running, quitting");
-            self.quit = true;
             event_loop.exit();
         }
     }
@@ -1090,6 +1094,7 @@ impl Launcher {
                 );
                 // Reachability in the top left corner.
                 let (dot, note) = match reach {
+                    _ if self.open.contains(&h.name) => (Some(GREEN), Some("Connected")),
                     Some(Reach::Online) => (Some(GREEN), None),
                     Some(Reach::Offline) => (Some(MUTED), Some("Offline")),
                     Some(Reach::Changed) => (Some(AMBER), Some("Identity changed")),
@@ -1461,7 +1466,7 @@ impl ApplicationHandler<UiEvent> for Launcher {
         let Some((window, renderer, egui)) = &mut self.gfx else {
             return;
         };
-        // Late events of a closed viewer window can still arrive here.
+        // Events of a viewer's window being prepared arrive here too.
         if id != window.id() {
             return;
         }
@@ -1477,10 +1482,9 @@ impl ApplicationHandler<UiEvent> for Launcher {
         }
         match event {
             WindowEvent::CloseRequested => {
-                if self.has_tray {
-                    // Keep running in the tray.
-                    self.gfx = None;
-                    self.window_wanted = false;
+                // Keep running in the tray, or for the open viewers.
+                if self.has_tray || !self.open.is_empty() {
+                    self.hide();
                 } else {
                     event_loop.exit();
                 }
@@ -1589,15 +1593,6 @@ impl ApplicationHandler<UiEvent> for Launcher {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        // The window stays open behind a viewer, whose loop takes the
-        // window's resizes: match the surface to the window again.
-        if matches!(cause, StartCause::Init)
-            && let Some((window, renderer, _)) = &mut self.gfx
-        {
-            let size = window.inner_size();
-            renderer.resize(size.width, size.height);
-            window.request_redraw();
-        }
         // Android announces its one window only once: a launcher started
         // again after a viewer creates it here.
         #[cfg(target_os = "android")]
@@ -1660,7 +1655,6 @@ impl ApplicationHandler<UiEvent> for Launcher {
             .as_ref()
             .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
         {
-            self.quit = true;
             event_loop.exit();
             return;
         }
@@ -1673,13 +1667,13 @@ impl ApplicationHandler<UiEvent> for Launcher {
             || self.probe.is_some()
             || self.hub.view.login.is_some()
             || std::env::var_os("ORIEL_DEBUG_SCREENSHOT").is_some();
-        event_loop.set_control_flow(if waiting {
-            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(100))
+        self.wake_at = if waiting {
+            Some(Instant::now() + Duration::from_millis(100))
         } else if self.gfx.is_some() && !self.hosts.is_empty() {
-            ControlFlow::WaitUntil(self.next_probe)
+            Some(self.next_probe)
         } else {
-            ControlFlow::Wait
-        });
+            None
+        };
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -1733,7 +1727,7 @@ mod tests {
         }
         store.save(&paths.known_hosts()).unwrap();
         let mut config = ClientConfig::default();
-        config.host_mut("alpha").show_stats = Some(true);
+        config.host_mut("alpha").show_stats = Some(crate::config::StatsView::Full);
 
         let mut d = HostEdit {
             original: "alpha".into(),
@@ -1752,7 +1746,10 @@ mod tests {
         let gamma = store.by_fingerprint(&fp(1)).unwrap();
         assert_eq!(gamma.name, "gamma");
         assert_eq!(gamma.address.as_deref(), Some("10.0.0.9"));
-        assert_eq!(config.hosts["gamma"].show_stats, Some(true));
+        assert_eq!(
+            config.hosts["gamma"].show_stats,
+            Some(crate::config::StatsView::Full)
+        );
         assert!(!config.hosts.contains_key("alpha"));
         let _ = std::fs::remove_dir_all(&paths.config_dir);
     }

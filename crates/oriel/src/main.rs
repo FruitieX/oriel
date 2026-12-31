@@ -469,7 +469,7 @@ fn run() -> Result<()> {
                     h.fullscreen = Some(true);
                 }
                 if stats {
-                    h.show_stats = Some(true);
+                    h.show_stats = Some(oriel_client::config::StatsView::Full);
                 }
                 if no_audio {
                     h.audio = Some(false);

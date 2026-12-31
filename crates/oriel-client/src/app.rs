@@ -13,20 +13,19 @@ use oriel_proto::{
     ClientMsg, CursorShape, CursorState, HostMsg, InputEvent, MouseButton, StreamSettings,
     SurfaceInfo, VirtualMode,
 };
-use parking_lot::Mutex;
 use winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
     event::{
         DeviceEvent, DeviceId, ElementState, KeyEvent, MouseScrollDelta, StartCause, WindowEvent,
     },
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::ActiveEventLoop,
     keyboard::{ModifiersState, PhysicalKey},
     window::{CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Window, WindowId},
 };
 
 use crate::{
-    config::{ClientConfig, Effective, Resolution, Screen},
+    config::{ClientConfig, Effective, Resolution, Screen, StatsView},
     connection,
     keymap::{Bindings, Command},
     reconnect::Reconnect,
@@ -186,74 +185,6 @@ fn interop(renderer: Option<&Renderer>) -> crate::decode::InteropSlot {
     slot
 }
 
-/// Show a connected session until it ends.
-pub fn run(
-    event_loop: &mut EventLoop<UiEvent>,
-    rt: &tokio::runtime::Runtime,
-    paths: &oriel_net::Paths,
-    connected: connection::Connected,
-    options: ViewerOptions,
-    prepared: Option<Prepared>,
-) -> Result<ViewerExit> {
-    use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
-    tracing::info!(host = %connected.host_name, "connected");
-    let _awake = crate::nap::begin("Showing a remote desktop");
-    let proxy = Mutex::new(event_loop.create_proxy());
-    // One frame notice at a time: the viewer takes the newest frame anyway,
-    // and a main thread held up (a hidden window on macOS) must not come
-    // back to a backlog of thousands.
-    let frame_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let pending = frame_pending.clone();
-    let sink: session::Sink = Arc::new(move |ev| {
-        if matches!(ev, UiEvent::FrameReady)
-            && pending.swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            return;
-        }
-        let _ = proxy.lock().send_event(ev);
-    });
-    let session = start_session(
-        rt.handle(),
-        connected.conn.clone(),
-        connected.ctl,
-        connected.started,
-        interop(prepared.as_ref().map(|p| &p.renderer)),
-        &options,
-        sink.clone(),
-    );
-    connected.timeline.mark("session");
-    let mut viewer = Viewer::new(
-        session,
-        connected.endpoint,
-        Context {
-            rt: rt.handle().clone(),
-            paths: paths.clone(),
-            sink,
-        },
-        options,
-        connected.timeline,
-    );
-    viewer.frame_pending = frame_pending;
-    viewer.prepared = prepared;
-    viewer.adopt_host(HostInfo {
-        name: connected.host_name,
-        displays: connected.displays,
-        codecs: connected.codecs,
-        audio_devices: connected.audio_devices,
-        virtual_display: connected.virtual_display,
-        protocol: connected.host_protocol,
-    });
-    event_loop.run_app_on_demand(&mut viewer)?;
-    viewer.reconnect = None;
-    viewer.session.close();
-    rt.block_on(async {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let _ = tokio::time::timeout(Duration::from_secs(1), viewer.endpoint.wait_idle()).await;
-    });
-    viewer.save();
-    Ok(viewer.exit.take().unwrap_or(ViewerExit::Closed))
-}
-
 /// What the viewer needs to connect again.
 struct Context {
     rt: tokio::runtime::Handle,
@@ -347,7 +278,16 @@ struct Gfx {
     inhibitor: Option<crate::inhibit::ShortcutInhibitor>,
 }
 
-struct Viewer {
+pub(crate) struct Viewer {
+    /// When to look again (see `about_to_wait`).
+    pub(crate) wake: Option<Instant>,
+    /// Set once it is over.
+    pub(crate) exit: Option<ViewerExit>,
+    /// Settings were saved since the app last looked.
+    pub(crate) saved: bool,
+    /// The user asked for the start window.
+    pub(crate) wants_launcher: bool,
+    _awake: crate::nap::Activity,
     /// Made before connecting; becomes `gfx`.
     prepared: Option<Prepared>,
     timeline: crate::timeline::Timeline,
@@ -382,6 +322,8 @@ struct Viewer {
     sized_window: bool,
     /// The resolution last asked of the host.
     sent_resolution: Option<(u32, u32)>,
+    /// The text size last asked of the host (see `update_scale`).
+    sent_scale: Option<Option<u32>>,
     shapes: HashMap<u64, CursorShape>,
     os_cursors: HashMap<u64, CustomCursor>,
     /// How much the local cursors are scaled: as much as the picture, so
@@ -399,6 +341,8 @@ struct Viewer {
     config: ClientConfig,
     in_force: Effective,
     config_dirty: bool,
+    /// The settings as last read or saved (see [`ClientConfig::save_changes`]).
+    config_base: ClientConfig,
     shortcuts: Bindings,
     panel: crate::settings_ui::Panel,
     focused: bool,
@@ -450,7 +394,6 @@ struct Viewer {
     frames_presented: u64,
     latency_ms: f32,
     screenshot_taken: bool,
-    exit: Option<ViewerExit>,
     clipboard_last: Option<String>,
     clipboard_polled: Instant,
     displays: Vec<oriel_proto::DisplayInfo>,
@@ -474,6 +417,99 @@ struct Viewer {
 }
 
 impl Viewer {
+    /// Start a session on a fresh connection. `sink` brings its events to
+    /// [`user_event`](ApplicationHandler::user_event).
+    pub(crate) fn open(
+        rt: &tokio::runtime::Handle,
+        paths: &oriel_net::Paths,
+        connected: connection::Connected,
+        options: ViewerOptions,
+        prepared: Option<Prepared>,
+        sink: session::Sink,
+        frame_pending: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        tracing::info!(host = %connected.host_name, "connected");
+        let session = start_session(
+            rt,
+            connected.conn.clone(),
+            connected.ctl,
+            connected.started,
+            interop(prepared.as_ref().map(|p| &p.renderer)),
+            &options,
+            sink.clone(),
+        );
+        connected.timeline.mark("session");
+        let mut viewer = Self::new(
+            session,
+            connected.endpoint,
+            Context {
+                rt: rt.clone(),
+                paths: paths.clone(),
+                sink,
+            },
+            options,
+            connected.timeline,
+        );
+        viewer.frame_pending = frame_pending;
+        viewer.prepared = prepared;
+        viewer.adopt_host(HostInfo {
+            name: connected.host_name,
+            displays: connected.displays,
+            codecs: connected.codecs,
+            audio_devices: connected.audio_devices,
+            virtual_display: connected.virtual_display,
+            protocol: connected.host_protocol,
+        });
+        viewer
+    }
+
+    /// Close the connection: why the viewer ended, and what remains to be
+    /// waited for.
+    pub(crate) fn finish(self) -> (ViewerExit, impl Future<Output = ()> + Send + use<>) {
+        self.session.close();
+        (
+            self.exit.unwrap_or(ViewerExit::Closed),
+            crate::launcher::goodbye(self.session, self.endpoint),
+        )
+    }
+
+    /// The host's name in the config.
+    pub(crate) fn target(&self) -> &str {
+        &self.options.target
+    }
+
+    pub(crate) fn owns(&self, id: WindowId) -> bool {
+        self.window().is_some_and(|w| w.id() == id)
+    }
+
+    pub(crate) fn focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Bring the window to the front.
+    pub(crate) fn focus(&self) {
+        if let Some(w) = self.window() {
+            crate::raise(w);
+        }
+    }
+
+    /// Take over settings another window saved, keeping changes made here.
+    pub(crate) fn reload_settings(&mut self) {
+        self.save();
+        let Some(paths) = &self.options.paths else {
+            return;
+        };
+        match ClientConfig::load(paths) {
+            Ok(config) if config != self.config => {
+                self.config_base = config.clone();
+                self.config = config;
+                self.sync();
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("cannot read settings: {e:#}"),
+        }
+    }
+
     fn new(
         session: Session,
         endpoint: quinn::Endpoint,
@@ -484,6 +520,11 @@ impl Viewer {
         let egui_ctx = egui::Context::default();
         crate::theme::style(&egui_ctx);
         Self {
+            wake: None,
+            exit: None,
+            saved: false,
+            wants_launcher: false,
+            _awake: crate::nap::begin("Showing a remote desktop"),
             prepared: None,
             timeline,
             session_started: Instant::now(),
@@ -504,6 +545,7 @@ impl Viewer {
             surface: None,
             sized_window: false,
             sent_resolution: options.settings.resolution,
+            sent_scale: None,
             shapes: HashMap::new(),
             os_cursors: HashMap::new(),
             cursor_scale: 1.0,
@@ -518,6 +560,7 @@ impl Viewer {
             shortcuts: options.config.bindings(),
             config: options.config.clone(),
             config_dirty: false,
+            config_base: options.config.clone(),
             panel: crate::settings_ui::Panel::new(true),
             focused: false,
             modifiers: ModifiersState::empty(),
@@ -565,7 +608,6 @@ impl Viewer {
             frames_presented: 0,
             latency_ms: 0.0,
             screenshot_taken: false,
-            exit: None,
             clipboard_last: None,
             clipboard_polled: Instant::now(),
             displays: Vec::new(),
@@ -719,6 +761,7 @@ impl Viewer {
         self.applied = None;
         self.last_move = None;
         self.sent_resolution = self.options.settings.resolution;
+        self.sent_scale = None;
         self.host_health = None;
         self.underruns = 0;
         self.last_shown = None;
@@ -1635,10 +1678,11 @@ impl Viewer {
                 self.edit(|h| h.fullscreen = Some(on));
             }
             Command::Stats => {
-                let on = !self.in_force.show_stats;
-                self.edit(|h| h.show_stats = Some(on));
+                let next = self.in_force.show_stats.next();
+                self.edit(|h| h.show_stats = Some(next));
             }
             Command::Disconnect => self.apply(Action::Disconnect),
+            Command::Computers => self.wants_launcher = true,
             Command::NextDisplay => self.cycle_display(1),
             Command::PreviousDisplay => self.cycle_display(-1),
         }
@@ -1746,18 +1790,20 @@ impl Viewer {
         if !self.forwarding() {
             return;
         }
-        let mut speed = f64::from(self.in_force.scroll_speed);
-        if self.in_force.invert_scroll {
-            speed = -speed;
-        }
+        let speed = f64::from(self.in_force.scroll_speed);
+        let sign = |inverted| if inverted { -speed } else { speed };
+        let (speed_x, speed_y) = (
+            sign(self.in_force.invert_scroll_x),
+            sign(self.in_force.invert_scroll_y),
+        );
         let (x, y) = match delta {
             MouseScrollDelta::LineDelta(x, y) => (f64::from(x) * 120.0, f64::from(y) * 120.0),
             // Roughly 50 px per wheel notch.
             MouseScrollDelta::PixelDelta(p) => (p.x * 120.0 / 50.0, p.y * 120.0 / 50.0),
         };
         // Preserve fractional wheel units, including slow line-based scrolling.
-        self.wheel_px.0 += x * speed;
-        self.wheel_px.1 += y * speed;
+        self.wheel_px.0 += x * speed_x;
+        self.wheel_px.1 += y * speed_y;
         let (dx, dy) = (
             self.wheel_px.0.trunc() as i32,
             self.wheel_px.1.trunc() as i32,
@@ -1772,7 +1818,7 @@ impl Viewer {
     /// The overlay shows something that changes without new frames.
     fn overlay_ticks(&self) -> bool {
         self.offline()
-            || self.in_force.show_stats
+            || self.in_force.show_stats != StatsView::Off
             || self.menu_open
             || !self.notices.is_empty()
             || (self.in_force.warnings != "off" && !self.diagnostics.warnings().is_empty())
@@ -1799,12 +1845,40 @@ impl Viewer {
         }
     }
 
+    /// Ask the host for the text size the settings want on its extra
+    /// display (it knows whether it shows one).
+    fn update_scale(&mut self) {
+        let (Some(window), Some(screen)) = (self.window(), self.screen()) else {
+            return;
+        };
+        let shown = match (self.sent_resolution, self.in_force.virtual_display) {
+            (Some((w, _)), _) => w,
+            (None, Some(mode)) => mode.width,
+            (None, None) => match &self.surface {
+                Some(s) => s.width,
+                None => return,
+            },
+        };
+        let wanted = self
+            .in_force
+            .text_size
+            .percent(shown, screen.size.0, window.scale_factor());
+        if wanted != self.sent_scale {
+            self.sent_scale = wanted;
+            if let Some(percent) = wanted {
+                tracing::info!(?percent, "asking the host for a text size");
+                self.session.send(ClientMsg::SetScale { percent });
+            }
+        }
+    }
+
     fn diagnose(&mut self) {
         let now = Instant::now();
         if now.duration_since(self.diagnosed) < Duration::from_secs(1) || self.closed.is_some() {
             return;
         }
         self.update_resolution();
+        self.update_scale();
         let elapsed = now.duration_since(self.diagnosed).as_secs_f32();
         self.diagnosed = now;
         let (summary, codec, software, full_chroma, jitter_ms) = {
@@ -1894,14 +1968,18 @@ impl Viewer {
     }
 
     /// Save changed settings.
-    fn save(&mut self) {
+    pub(crate) fn save(&mut self) {
         if !std::mem::take(&mut self.config_dirty) {
             return;
         }
-        if let Some(paths) = &self.options.paths
-            && let Err(e) = self.config.save(paths)
-        {
-            tracing::warn!("cannot save settings: {e:#}");
+        if let Some(paths) = &self.options.paths {
+            match self.config.save_changes(&self.config_base, paths) {
+                Ok(()) => {
+                    self.config_base = self.config.clone();
+                    self.saved = true;
+                }
+                Err(e) => tracing::warn!("cannot save settings: {e:#}"),
+            }
         }
     }
 
@@ -2048,6 +2126,7 @@ impl Viewer {
             self.update_cursor();
         }
         self.update_resolution();
+        self.update_scale();
         self.request_redraw();
     }
 
@@ -2205,6 +2284,10 @@ impl Viewer {
                 self.edit(|h| h.touch_buttons = Some(on));
                 self.save();
             }
+            Action::ShowStats(view) => {
+                self.edit(|h| h.show_stats = Some(view));
+                self.save();
+            }
             Action::ToggleSticky(i) => {
                 self.sticky[i] = !self.sticky[i];
                 self.request_redraw();
@@ -2293,6 +2376,7 @@ impl Viewer {
 enum Action {
     OpenMenu,
     DismissWarning(crate::diagnostics::Issue),
+    ShowStats(StatsView),
     /// A command from the quick menu.
     Run(Command),
     CloseMenu,
@@ -2381,7 +2465,7 @@ struct OverlayState {
     host_name: String,
     shortcut: String,
     menu_open: bool,
-    show_stats: bool,
+    show_stats: StatsView,
     fullscreen: bool,
     shortcuts: Bindings,
     /// The host's displays, and the one streamed (none for an extra display).
@@ -2434,36 +2518,43 @@ impl From<&Viewer> for OverlayState {
     fn from(v: &Viewer) -> Self {
         let summary = v.session.stats.lock().summary();
         let s = v.session.stats.lock();
-        let stats_line = format!(
-            "{} {}×{} · {:.0} fps · {:.1} Mbit/s{} · encode {:.1} ms · decode {:.1} ms · capture→draw {:.1} ms · RTT {:.1} ms · jitter {:.1} ms{} · shown ±{:.1} ms\n{} · {}{}",
-            s.codec,
-            s.resolution.0,
-            s.resolution.1,
-            summary.fps,
-            summary.mbps,
-            v.host_health
-                .filter(|(h, _)| h.bitrate_kbps > 0)
-                .map(|(h, _)| format!(" (target {:.1})", h.bitrate_kbps as f32 / 1000.0))
-                .unwrap_or_default(),
-            summary.encode_ms,
-            summary.decode_ms,
-            v.latency_ms,
-            v.session.rtt().as_secs_f32() * 1000.0,
-            s.jitter_ms,
-            v.buffer_ms
-                .map(|b| format!(" · buffer {b:.0} ms"))
-                .unwrap_or_default(),
-            v.shown_jitter_ms,
-            s.decoder,
-            v.gfx
-                .as_ref()
-                .map_or("", |g| g.renderer.adapter_info.as_str()),
-            if s.repaired > 0 {
-                format!(" · {} frames repaired", s.repaired)
-            } else {
-                String::new()
-            },
-        );
+        let stats_line = match v.in_force.show_stats {
+            StatsView::Off => String::new(),
+            StatsView::Mini => format!(
+                "{:.0} fps · {:.0} ms · {:.1} Mbit/s",
+                summary.fps, v.latency_ms, summary.mbps
+            ),
+            StatsView::Full => format!(
+                "{} {}×{} · {:.0} fps · {:.1} Mbit/s{} · encode {:.1} ms · decode {:.1} ms · capture→draw {:.1} ms · RTT {:.1} ms · jitter {:.1} ms{} · shown ±{:.1} ms\n{} · {}{}",
+                s.codec,
+                s.resolution.0,
+                s.resolution.1,
+                summary.fps,
+                summary.mbps,
+                v.host_health
+                    .filter(|(h, _)| h.bitrate_kbps > 0)
+                    .map(|(h, _)| format!(" (target {:.1})", h.bitrate_kbps as f32 / 1000.0))
+                    .unwrap_or_default(),
+                summary.encode_ms,
+                summary.decode_ms,
+                v.latency_ms,
+                v.session.rtt().as_secs_f32() * 1000.0,
+                s.jitter_ms,
+                v.buffer_ms
+                    .map(|b| format!(" · buffer {b:.0} ms"))
+                    .unwrap_or_default(),
+                v.shown_jitter_ms,
+                s.decoder,
+                v.gfx
+                    .as_ref()
+                    .map_or("", |g| g.renderer.adapter_info.as_str()),
+                if s.repaired > 0 {
+                    format!(" · {} frames repaired", s.repaired)
+                } else {
+                    String::new()
+                },
+            ),
+        };
         drop(s);
         // Draw the host's cursor ourselves when the local pointer is not
         // showing it: in relative mode, or when the host's own mouse moves
@@ -2717,9 +2808,12 @@ fn overlay(ctx: &egui::Context, s: &OverlayState, settings: &mut MenuSettings) -
         );
     }
 
-    if s.show_stats {
-        egui::Area::new(egui::Id::unique("stats"))
+    if s.show_stats != StatsView::Off {
+        let width = (ctx.content_rect().width() - 40.0).max(100.0);
+        // An area keeps the width it had, so each view has its own.
+        egui::Area::new(egui::Id::unique("stats").with(s.show_stats == StatsView::Mini))
             .anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 8.0))
+            .default_width(width)
             .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
@@ -3114,20 +3208,32 @@ fn quick_menu(ui: &mut egui::Ui, s: &OverlayState, actions: &mut Vec<Action>) {
         actions.push(Action::Run(Command::Fullscreen));
         ui.close();
     }
-    if item(
-        ui,
-        "Statistics overlay",
-        Some(Command::Stats),
-        Mark::Check(s.show_stats),
-    ) {
-        actions.push(Action::Run(Command::Stats));
-        ui.close();
-    }
+    ui.menu_button("      Statistics", |ui| {
+        ui.set_min_width(140.0);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        for (view, label) in StatsView::ALL {
+            if item(ui, label, None, Mark::Radio(s.show_stats == view)) {
+                actions.push(Action::ShowStats(view));
+                ui.close();
+            }
+        }
+        if let Some(key) = s.shortcuts.get(Command::Stats) {
+            ui.separator();
+            crate::theme::note(ui, &format!("{key} switches"));
+        }
+    });
     if item(ui, "Send Ctrl+Alt+Del", None, Mark::None) {
         actions.push(Action::SecureAttention);
         ui.close();
     }
     ui.separator();
+    // Android has one window.
+    if !cfg!(target_os = "android")
+        && item(ui, "Other computers…", Some(Command::Computers), Mark::None)
+    {
+        actions.push(Action::Run(Command::Computers));
+        ui.close();
+    }
     let disconnect = egui::RichText::new("      Disconnect").color(crate::theme::RED);
     let mut button = egui::Button::new(disconnect);
     if let Some(key) = s.shortcuts.get(Command::Disconnect) {
@@ -3203,7 +3309,9 @@ impl ApplicationHandler<UiEvent> for Viewer {
                 Ok(w) => (Arc::new(w), None),
                 Err(e) => {
                     tracing::error!("cannot create window: {e}");
-                    event_loop.exit();
+                    self.exit.get_or_insert(ViewerExit::Lost {
+                        reason: format!("cannot open a window: {e}"),
+                    });
                     return;
                 }
             },
@@ -3222,7 +3330,9 @@ impl ApplicationHandler<UiEvent> for Viewer {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("cannot initialise rendering: {e:#}");
-                event_loop.exit();
+                self.exit.get_or_insert(ViewerExit::Lost {
+                    reason: format!("cannot draw: {e:#}"),
+                });
                 return;
             }
         };
@@ -3272,6 +3382,7 @@ impl ApplicationHandler<UiEvent> for Viewer {
             }
         }
         self.fit_window();
+        self.update_scale();
         self.update_cursor();
         // Android said "focused" once, to the launcher: a shown app has it.
         if cfg!(target_os = "android") {
@@ -3279,10 +3390,8 @@ impl ApplicationHandler<UiEvent> for Viewer {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(gfx) = &mut self.gfx else { return };
-        // The launcher's window stays open behind this one: its events
-        // (close, resize, visibility) are not the viewer's.
         if id != gfx.window.id() {
             return;
         }
@@ -3312,7 +3421,6 @@ impl ApplicationHandler<UiEvent> for Viewer {
             WindowEvent::CloseRequested => {
                 self.session.close();
                 self.exit.get_or_insert(ViewerExit::Closed);
-                event_loop.exit();
             }
             WindowEvent::Resized(size) => {
                 gfx.renderer.resize(size.width, size.height);
@@ -3428,14 +3536,12 @@ impl ApplicationHandler<UiEvent> for Viewer {
                     // Hand back to the launcher, which shows the reason.
                     self.exit = Some(ViewerExit::Lost { reason });
                 }
-                event_loop.exit();
             }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.exit.is_some() {
-            event_loop.exit();
             return;
         }
         self.check_link();
@@ -3469,7 +3575,6 @@ impl ApplicationHandler<UiEvent> for Viewer {
                 tracing::info!(frames = self.frames_presented, "screenshot done, exiting");
                 self.session.close();
                 self.exit.get_or_insert(ViewerExit::Closed);
-                event_loop.exit();
                 return;
             }
         }
@@ -3532,7 +3637,7 @@ impl ApplicationHandler<UiEvent> for Viewer {
         if let Some(due) = self.gestures.deadline() {
             wake = Some(wake.map_or(due, |w| w.min(due)));
         }
-        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        self.wake = wake;
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -3565,13 +3670,7 @@ impl ApplicationHandler<UiEvent> for Viewer {
         }
     }
 
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        // Android announces its one window only once, before the launcher.
-        #[cfg(target_os = "android")]
-        if matches!(cause, StartCause::Init) && crate::android::app().native_window().is_some() {
-            self.resumed(event_loop);
-        }
-        let _ = event_loop;
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         if !matches!(cause, StartCause::ResumeTimeReached { .. }) {
             return;
         }

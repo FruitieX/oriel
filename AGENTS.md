@@ -73,7 +73,8 @@ Read [docs/architecture.md](docs/architecture.md) first.
   Accessibility permission) checks that the viewer's window sends keyboard
   and mouse input to the host, opened by `oriel connect` and by a click in the
   start window. winit detaches every open window when an event loop ends, so
-  on macOS no window may outlive the loop it was made in.
+  on macOS no window may outlive the loop it was made in: the start window and
+  all viewers share one (`oriel-client/src/launcher/shell.rs`).
 - Logs of the installed Mac app: `open --env ORIEL_LOG=info,oriel_host=debug
   /Applications/oriel.app --args --log-file /tmp/oriel.log`.
 - Windows is tested on the owner's Windows PC through the Samba
@@ -189,6 +190,8 @@ Read [docs/architecture.md](docs/architecture.md) first.
 - `oriel host --test-pattern` streams a synthetic pattern that draws the
   input it receives (F9 toggles the "captured cursor" state).
 - Use separate `ORIEL_CONFIG_DIR`s for host and client on one machine.
+- `scripts/test-viewers.sh` clicks through several viewers in one client on
+  a virtual X server, and leaves screenshots (its header says how to run it).
 - `oriel connect <host> --headless N` streams without a window and prints
   stats once a second. It moves the host's mouse to exercise input; set
   `ORIEL_HEADLESS_STILL=1` against a real desktop, where hover effects

@@ -15,6 +15,13 @@ app in more detail.
   **Ctrl+Alt+Shift+M**) opens the full menu. Drag it anywhere; Settings →
   Interface picks its look (logo and shortcut, shortcut, logo) and size, or
   hides it. While either is open, keys and shortcuts (Alt+Tab) stay local.
+- Several computers at once: "Other computers…" in the menu button's quick
+  actions (**Ctrl+Alt+Shift+O**) opens the start window without
+  disconnecting. Each computer has a window of its own; keys, controllers and
+  the clipboard go to the one in front. Clicking a connected computer brings
+  its window up. (Not on Android, which shows one at a time.)
+- Statistics are off, mini (frame rate, latency, bitrate) or full: choose in
+  the quick actions, or press **Ctrl+Alt+Shift+S** to go through them.
 - The host's display can switch to a resolution for the session: one it
   lists, or this computer's screen scaled 10–100 % (the closest mode the
   display supports, preferring the same shape). The scale is remembered for
@@ -40,8 +47,13 @@ app in more detail.
   [Apollo](https://github.com/ClassicOldSong/Apollo/releases)'s installer;
   oriel only needs the driver, not Apollo). The client draws the host's
   cursor when the host's own mouse moves it onto that display.
-- Shortcuts for the menu, fullscreen, next/previous display, statistics and
-  disconnecting; rebind them in Settings → Input.
+- Text on a Windows host's extra display is as large as on the client's
+  screen, at any resolution: use the full one for sharp text rather than a
+  lower one for large text. Session settings → Text size picks another size
+  or leaves the host's own. A Mac makes large extra displays Retina ones by
+  itself.
+- Shortcuts for the menu, fullscreen, next/previous display, statistics,
+  other computers and disconnecting; rebind them in Settings → Input.
 - Codecs: HEVC/H.264/AV1 through FFmpeg, and, experimentally,
   [PyroWave](https://github.com/Themaister/pyrowave) for fast LANs
   (`--codec pyrowave`, or `--codec auto` to switch between PyroWave and HEVC
@@ -183,6 +195,7 @@ fullscreen = "Ctrl+Alt+Shift+F"
 next_display = "Ctrl+Alt+Shift+Right"
 previous_display = "Ctrl+Alt+Shift+Left"
 stats = "Ctrl+Alt+Shift+S"
+computers = "Ctrl+Alt+Shift+O"
 disconnect = "Ctrl+Alt+Shift+Q"
 ```
 

@@ -47,6 +47,14 @@ pub enum UiEvent {
     },
 }
 
+/// An event in the app's loop, which the start window and the viewers share.
+pub struct AppEvent {
+    /// The viewer it is for; none for the start window (or, on Android,
+    /// whichever has the window).
+    pub viewer: Option<u64>,
+    pub event: UiEvent,
+}
+
 /// How long a frame stream may make no progress before it is skipped.
 const FRAME_STALL: Duration = Duration::from_secs(1);
 

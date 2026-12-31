@@ -28,10 +28,10 @@ use winit::{
     platform::android::activity::AndroidApp,
 };
 
-use crate::session::UiEvent;
+use crate::session::{AppEvent, UiEvent};
 
 static APP: OnceLock<AndroidApp> = OnceLock::new();
-static PROXY: Mutex<Option<EventLoopProxy<UiEvent>>> = Mutex::new(None);
+static PROXY: Mutex<Option<EventLoopProxy<AppEvent>>> = Mutex::new(None);
 static INPUT: Mutex<Vec<TextInput>> = Mutex::new(Vec::new());
 static INSETS: Mutex<Insets> = Mutex::new(Insets {
     bars: [0.0; 4],
@@ -52,21 +52,26 @@ pub fn data_dir() -> Result<PathBuf> {
     app().internal_data_path().context("no app data directory")
 }
 
-pub(crate) fn set_proxy(proxy: EventLoopProxy<UiEvent>) {
+pub(crate) fn set_proxy(proxy: EventLoopProxy<AppEvent>) {
     *PROXY.lock() = Some(proxy);
 }
 
-fn wake() {
+fn post(event: UiEvent) {
     if let Some(p) = &*PROXY.lock() {
-        let _ = p.send_event(UiEvent::Platform);
+        let _ = p.send_event(AppEvent {
+            viewer: None,
+            event,
+        });
     }
+}
+
+fn wake() {
+    post(UiEvent::Platform);
 }
 
 /// Back, from the activity's `OnBackInvokedCallback`.
 pub fn back() {
-    if let Some(p) = &*PROXY.lock() {
-        let _ = p.send_event(UiEvent::Back);
-    }
+    post(UiEvent::Back);
 }
 
 /// What the soft keyboard did.
@@ -331,9 +336,7 @@ impl HardwareKey {
 }
 
 fn send(input: Input) {
-    if let Some(p) = &*PROXY.lock() {
-        let _ = p.send_event(UiEvent::Input(input));
-    }
+    post(UiEvent::Input(input));
 }
 
 pub fn touch(phase: i32, id: i32, (x, y): (f32, f32), age_ms: i32) {

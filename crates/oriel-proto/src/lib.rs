@@ -26,7 +26,7 @@ pub const ALPN: &[u8] = b"oriel/1";
 /// when it only checks whether the host is up.
 pub const PROBE_REASON: &[u8] = b"probe";
 
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 pub const DEFAULT_PORT: u16 = 48600;
 /// Upper bound for a single control/input message.
 pub const MAX_MESSAGE_LEN: usize = 32 * 1024 * 1024;
@@ -269,6 +269,13 @@ pub enum ClientMsg {
     /// `RequestKeyframe` for an added surface.
     RequestSurfaceKeyframe {
         id: SurfaceId,
+    },
+    /// Show text and windows on the virtual monitors at this size, in per
+    /// cent (Windows hosts); `None` is what the system recommends for the
+    /// resolution. Sent after `StartStream`; without it the host's own
+    /// setting stays.
+    SetScale {
+        percent: Option<u32>,
     },
 }
 

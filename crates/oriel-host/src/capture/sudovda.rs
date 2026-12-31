@@ -25,9 +25,10 @@ use windows::{
                 SetupDiGetDeviceInterfaceDetailW,
             },
             Display::{
-                DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_MODE_INFO,
-                DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-                DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+                DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+                DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+                DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
                 QueryDisplayConfig,
             },
         },
@@ -270,6 +271,7 @@ impl VirtualMonitor {
         if let Some(a) = *attached {
             if apply_mode(&a.device_name, mode) {
                 *self.mode.lock() = mode;
+                apply_scale(&a.out);
                 return Ok(());
             }
             tracing::info!(?mode, "adding the virtual monitor again for this mode");
@@ -465,6 +467,7 @@ fn add(driver: &Driver, mode: VirtualMode, number: u32) -> Result<Attached> {
     }
     let device_name = device_name.context("the virtual monitor did not appear")?;
     apply_mode(&device_name, mode);
+    apply_scale(&out);
     tracing::info!(
         ?mode,
         name = %String::from_utf16_lossy(&device_name).trim_end_matches('\0'),
@@ -473,8 +476,114 @@ fn add(driver: &Driver, mode: VirtualMode, number: u32) -> Result<Attached> {
     Ok(Attached { out, device_name })
 }
 
+/// The scale clients asked for; `None` until one did.
+static SCALE: Mutex<Option<Option<u32>>> = Mutex::new(None);
+
+/// Set the virtual monitors' scale, now and when they are added.
+pub fn set_scale(percent: Option<u32>) {
+    *SCALE.lock() = Some(percent);
+    for state in &STATES {
+        // Holding the state: nothing adds the monitor meanwhile.
+        let state = state.lock();
+        let attached = state.monitor().and_then(|m| *m.attached.lock());
+        if let Some(a) = attached {
+            apply_scale(&a.out);
+        }
+    }
+}
+
+/// The scales Windows offers, in per cent.
+const SCALES: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+/// What the display settings use, undocumented: steps in [`SCALES`] from
+/// the one Windows recommends for the monitor.
+#[repr(C)]
+#[derive(Default)]
+struct GetScale {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    min: i32,
+    current: i32,
+    max: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct SetScale {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    steps: i32,
+}
+
+const _: () = assert!(size_of::<GetScale>() == 32 && size_of::<SetScale>() == 24);
+
+/// The steps from the recommended scale to the one nearest `percent`, when
+/// the lowest (100 %) is `min` steps from it.
+fn scale_steps(percent: Option<u32>, min: i32, max: i32) -> i32 {
+    let Some(percent) = percent else { return 0 };
+    let nearest = SCALES
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, s)| s.abs_diff(percent))
+        .map_or(0, |(i, _)| i as i32);
+    (nearest + min).clamp(min, max.max(min))
+}
+
+fn apply_scale(out: &AddOut) {
+    let Some(percent) = *SCALE.lock() else { return };
+    let Some((adapter, id)) = source(out) else {
+        return;
+    };
+    let header = |kind: i32, size: usize| DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(kind),
+        size: size as u32,
+        adapterId: adapter,
+        id,
+    };
+    let mut now = GetScale {
+        header: header(-3, size_of::<GetScale>()),
+        ..Default::default()
+    };
+    // SAFETY: both structures start with a header that tells their size.
+    unsafe {
+        let error = DisplayConfigGetDeviceInfo(&mut now.header);
+        if error != 0 {
+            tracing::warn!(error, "cannot read the virtual monitor's scale");
+            return;
+        }
+        let steps = scale_steps(percent, now.min, now.max);
+        if steps == now.current {
+            return;
+        }
+        let set = SetScale {
+            header: header(-4, size_of::<SetScale>()),
+            steps,
+        };
+        let error = DisplayConfigSetDeviceInfo(&set.header);
+        if error != 0 {
+            tracing::warn!(error, ?percent, "cannot set the virtual monitor's scale");
+        } else {
+            let scale = SCALES.get((steps - now.min) as usize);
+            tracing::info!(?percent, ?scale, "set the virtual monitor's scale");
+        }
+    }
+}
+
 /// The GDI device name of the monitor the driver reported.
 fn gdi_name(out: &AddOut) -> Option<[u16; 32]> {
+    let (adapter, id) = source(out)?;
+    let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+    name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+    name.header.adapterId = adapter;
+    name.header.id = id;
+    // SAFETY: the header tells the structure's size.
+    if unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } != 0 {
+        return None;
+    }
+    Some(name.viewGdiDeviceName)
+}
+
+/// What Windows shows on that monitor: its adapter and id.
+fn source(out: &AddOut) -> Option<(LUID, u32)> {
     unsafe {
         let (mut paths, mut modes) = (0u32, 0u32);
         if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes).is_err() {
@@ -499,15 +608,7 @@ fn gdi_name(out: &AddOut) -> Option<[u16; 32]> {
                 && p.targetInfo.adapterId.LowPart == out.adapter.LowPart
                 && p.targetInfo.adapterId.HighPart == out.adapter.HighPart
         })?;
-        let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-        name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-        name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
-        name.header.adapterId = path.sourceInfo.adapterId;
-        name.header.id = path.sourceInfo.id;
-        if DisplayConfigGetDeviceInfo(&mut name.header) != 0 {
-            return None;
-        }
-        Some(name.viewGdiDeviceName)
+        Some((path.sourceInfo.adapterId, path.sourceInfo.id))
     }
 }
 
@@ -547,5 +648,23 @@ fn apply_mode(device: &[u16; 32], mode: VirtualMode) -> bool {
             tracing::warn!(?mode, ?result, "cannot set the virtual monitor's mode");
         }
         result == DISP_CHANGE_SUCCESSFUL
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scale_steps;
+
+    #[test]
+    fn scales_count_from_the_recommended_one() {
+        // 150 % is recommended (two steps up from 100 %), up to 225 %.
+        assert_eq!(scale_steps(None, -2, 3), 0);
+        assert_eq!(scale_steps(Some(150), -2, 3), 0);
+        assert_eq!(scale_steps(Some(100), -2, 3), -2);
+        assert_eq!(scale_steps(Some(200), -2, 3), 2);
+        assert_eq!(scale_steps(Some(167), -2, 3), 1);
+        assert_eq!(scale_steps(Some(400), -2, 3), 3);
+        // Too small for more than 100 %.
+        assert_eq!(scale_steps(Some(200), 0, 0), 0);
     }
 }

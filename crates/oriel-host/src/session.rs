@@ -802,6 +802,7 @@ pub async fn run(
                         | ClientMsg::SetVirtualDisplay { .. }
                         | ClientMsg::SetResolution { .. }
                         | ClientMsg::SetMirror { .. }
+                        | ClientMsg::SetScale { .. }
                         | ClientMsg::AddSurface { .. },
                     ) if input_only => {}
                     Some(ClientMsg::AddSurface { id, source }) => {
@@ -934,6 +935,13 @@ pub async fn run(
                     }
                     Some(ClientMsg::SetMirror { enabled }) => {
                         crate::capture::set_mirror(options.source, enabled);
+                    }
+                    Some(ClientMsg::SetScale { percent }) => {
+                        let source = options.source;
+                        // Waits while a virtual monitor is being added.
+                        tokio::task::spawn_blocking(move || {
+                            crate::capture::set_scale(source, percent);
+                        });
                     }
                     Some(ClientMsg::SetMuteHost { enabled }) => {
                         if !enabled {

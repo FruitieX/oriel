@@ -383,16 +383,19 @@ pub enum Command {
     NextDisplay,
     PreviousDisplay,
     Stats,
+    /// Open the start window, to connect to another computer too.
+    Computers,
     Disconnect,
 }
 
 impl Command {
-    pub const ALL: [Command; 6] = [
+    pub const ALL: [Command; 7] = [
         Command::Menu,
         Command::Fullscreen,
         Command::NextDisplay,
         Command::PreviousDisplay,
         Command::Stats,
+        Command::Computers,
         Command::Disconnect,
     ];
 
@@ -404,6 +407,7 @@ impl Command {
             Command::NextDisplay => "next_display",
             Command::PreviousDisplay => "previous_display",
             Command::Stats => "stats",
+            Command::Computers => "computers",
             Command::Disconnect => "disconnect",
         }
     }
@@ -414,7 +418,8 @@ impl Command {
             Command::Fullscreen => "Toggle fullscreen",
             Command::NextDisplay => "Next display",
             Command::PreviousDisplay => "Previous display",
-            Command::Stats => "Toggle statistics",
+            Command::Stats => "Statistics: mini, full, off",
+            Command::Computers => "Other computers",
             Command::Disconnect => "Disconnect",
         }
     }
@@ -426,6 +431,7 @@ impl Command {
             Command::NextDisplay => "Ctrl+Alt+Shift+ArrowRight",
             Command::PreviousDisplay => "Ctrl+Alt+Shift+ArrowLeft",
             Command::Stats => "Ctrl+Alt+Shift+S",
+            Command::Computers => "Ctrl+Alt+Shift+O",
             Command::Disconnect => "Ctrl+Alt+Shift+Q",
         }
     }

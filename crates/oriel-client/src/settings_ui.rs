@@ -249,11 +249,20 @@ impl Panel {
             rows.toggle(
                 ui,
                 "Invert scrolling",
-                "Scroll the other way round",
+                "Up and down",
                 "Reverses the mouse wheel, touchpad and touch scrolling sent to the host",
-                |c| c.invert_scroll,
-                |c, v| c.invert_scroll = v,
-                |h| &mut h.invert_scroll,
+                |c| c.invert_scroll_y,
+                |c, v| c.invert_scroll_y = v,
+                |h| &mut h.invert_scroll_y,
+            );
+            rows.toggle(
+                ui,
+                "",
+                "Left and right",
+                "",
+                |c| c.invert_scroll_x,
+                |c, v| c.invert_scroll_x = v,
+                |h| &mut h.invert_scroll_x,
             );
             rows.toggle(
                 ui,
@@ -622,6 +631,24 @@ fn display_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
                     save_resolution(rows, &host, screen, value);
                 }
             }
+            let platform = rows
+                .config
+                .hosts
+                .get(&host)
+                .and_then(|h| h.platform.as_deref());
+            if live.virtual_ok && platform == Some("windows") {
+                rows.choice(
+                    ui,
+                    "Text size",
+                    "On the extra display (also the one used when no monitor is on). Like \
+                     this screen: as large as text is here, whatever the resolution, so \
+                     there is no need for a lower one",
+                    |_| "client".into(),
+                    |_, _| {},
+                    |h| &mut h.text_size,
+                    &crate::config::TEXT_SIZES,
+                );
+            }
             fullscreen_row(ui, rows);
         });
     } else {
@@ -946,14 +973,18 @@ fn video_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
 
 fn interface_tab(ui: &mut Ui, rows: &mut Rows) {
     grid(ui, "interface", |ui| {
-        rows.toggle(
+        rows.row(
             ui,
             "Statistics",
-            "Show the statistics overlay",
-            "",
+            "Shown over the picture. Mini: frame rate, latency and bitrate",
             |c| c.show_stats,
             |c, v| c.show_stats = v,
             |h| &mut h.show_stats,
+            |ui, v, _| {
+                for (view, label) in crate::config::StatsView::ALL {
+                    ui.selectable_value(v, view, label);
+                }
+            },
         );
         rows.choice(
             ui,

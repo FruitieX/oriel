@@ -11,7 +11,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicIsize, Ordering},
     },
 };
@@ -30,11 +30,13 @@ use windows::Win32::{
     },
 };
 
+// Every viewer has a hook, of which one at a time takes keys: that of the
+// window named here.
 /// Keys taken by the hook: (HID usage, pressed).
 static QUEUE: Mutex<Vec<(u16, bool)>> = Mutex::new(Vec::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
-static WAKE: OnceLock<Mutex<Option<Box<dyn Fn() + Send>>>> = OnceLock::new();
+static WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 
 fn set1_to_hid() -> &'static HashMap<u16, u16> {
     static TABLE: OnceLock<HashMap<u16, u16>> = OnceLock::new();
@@ -63,7 +65,7 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
             };
             if let Some(usage) = usage {
                 QUEUE.lock().push((usage, down));
-                if let Some(wake) = WAKE.get_or_init(Default::default).lock().as_ref() {
+                if let Some(wake) = WAKE.lock().as_ref() {
                     wake();
                 }
                 // Swallow it: the app forwards it to the host.
@@ -79,13 +81,14 @@ pub struct KeyboardHook {
     /// The hook's thread, which ends on `WM_QUIT`.
     thread: Option<std::thread::JoinHandle<()>>,
     thread_id: u32,
+    window: isize,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl KeyboardHook {
     /// `wake` is called (from the hook) when keys are queued.
-    pub fn install(window: HWND, wake: impl Fn() + Send + 'static) -> Option<Self> {
-        WINDOW.store(window.0 as isize, Ordering::Relaxed);
-        *WAKE.get_or_init(Default::default).lock() = Some(Box::new(wake));
+    pub fn install(window: HWND, wake: impl Fn() + Send + Sync + 'static) -> Option<Self> {
+        let window = window.0 as isize;
         let (tx, rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("oriel-keyboard-hook".into())
@@ -120,6 +123,8 @@ impl KeyboardHook {
             Ok(Some(thread_id)) => Some(Self {
                 thread: Some(thread),
                 thread_id,
+                window,
+                wake: Arc::new(wake),
             }),
             _ => {
                 let _ = thread.join();
@@ -130,21 +135,40 @@ impl KeyboardHook {
 
     /// Take keys only while they should go to the host.
     pub fn set_active(&self, active: bool) {
+        if !active && !self.current() {
+            return; // Another viewer has the keyboard already.
+        }
+        if active && !self.current() {
+            ACTIVE.store(false, Ordering::Relaxed);
+            QUEUE.lock().clear();
+            *WAKE.lock() = Some(self.wake.clone());
+            WINDOW.store(self.window, Ordering::Relaxed);
+        }
         ACTIVE.store(active, Ordering::Relaxed);
         if !active {
             QUEUE.lock().clear();
         }
     }
 
+    fn current(&self) -> bool {
+        WINDOW.load(Ordering::Relaxed) == self.window
+    }
+
     pub fn drain(&self) -> Vec<(u16, bool)> {
+        if !self.current() {
+            return Vec::new();
+        }
         std::mem::take(&mut *QUEUE.lock())
     }
 }
 
 impl Drop for KeyboardHook {
     fn drop(&mut self) {
-        ACTIVE.store(false, Ordering::Relaxed);
-        *WAKE.get_or_init(Default::default).lock() = None;
+        if self.current() {
+            ACTIVE.store(false, Ordering::Relaxed);
+            WINDOW.store(0, Ordering::Relaxed);
+            *WAKE.lock() = None;
+        }
         // SAFETY: a plain call; the thread's queue exists (see `install`).
         let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         if let Some(thread) = self.thread.take() {

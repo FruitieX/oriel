@@ -23,6 +23,15 @@ pub(crate) fn app_window(
         winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "oriel", "oriel");
     attrs
 }
+
+/// Bring an open window to the front.
+pub(crate) fn raise(window: &winit::window::Window) {
+    window.set_minimized(false);
+    window.focus_window();
+    // Wayland lets no window do that: ask for attention instead.
+    #[cfg(target_os = "linux")]
+    window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+}
 mod gamepad;
 pub mod headless;
 #[cfg(target_os = "linux")]
