@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use crate::{
     connection::{self, Connected},
     session::{Sink, UiEvent},
+    timeline::Timeline,
 };
 
 /// How long to wait for the new session's first picture before showing the
@@ -82,7 +83,7 @@ impl Reconnect {
                 sink.clone(),
             );
             let task = rt.spawn(async move {
-                let connected = connection::connect(&paths, &target).await;
+                let connected = connection::connect(&paths, &target, None, Timeline::start()).await;
                 *out.lock() = Some(connected);
                 sink(UiEvent::Refresh);
             });

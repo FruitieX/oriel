@@ -178,6 +178,11 @@ Read [docs/architecture.md](docs/architecture.md) first.
   link. `ORIEL_HEADLESS_SMOOTHING=off` disables automatic playout.
   Compare with `SCENARIO=lan scripts/test-mobile.sh --low-latency`.
   Headless timings exclude the actual window and display.
+- Time to the first picture: `scripts/test-connect.sh` (same requirements,
+  a release build, `RTT_MS=40` for a slower link) fails over `MAX_MS`. It has
+  no window, sound, hub or display mode change, which cost the most: for
+  those read the client's "first picture after … ms" log line on real
+  machines. A busy machine easily doubles the numbers.
 - Bad networks on one machine: the client's `ORIEL_DEBUG_LIMIT_KBPS=N`
   emulates a slow link (automatic bitrate should cut within a second),
   `ORIEL_DEBUG_JITTER_MS=N` holds up every third frame (compare Smoothness

@@ -21,7 +21,8 @@ app in more detail.
   each screen of this computer, so a laptop's own screen can use 50 % and a
   docked monitor 100 %; it follows the window between them. Windows hosts
   set the resolution again when a monitor that slept comes back in its own
-  mode.
+  mode. The picture starts at the display's own size and switches right
+  after; the display changes back a minute after you disconnect.
 - System audio (Opus) from the host output you pick in the menu, played on
   the local output chosen in Settings.
 - Clipboard sync of text and images (images as PNG, up to 24 MB).

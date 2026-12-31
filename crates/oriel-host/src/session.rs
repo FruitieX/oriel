@@ -20,10 +20,16 @@ use crate::{
     server::HostOptions,
 };
 
+/// How long a session waits for its first picture before it changes the
+/// display's mode and starts the sound (a display that is off sends none).
+const SETTLE_BY: Duration = Duration::from_secs(1);
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     conn: quinn::Connection,
     mut ctl: ControlStream,
     client_protocol: u32,
+    has_display: bool,
     options: Arc<HostOptions>,
     test: TestState,
     status: Arc<parking_lot::Mutex<crate::server::HostStatus>>,
@@ -136,6 +142,13 @@ pub async fn run(
         tracing::warn!("{text}");
         ctl.send(&HostMsg::Notice { text }).await?;
     }
+    // Changing a display's mode or adding a virtual one takes Windows most
+    // of a second. Stream the display as it is first, and switch once the
+    // client has a picture.
+    let mut virtual_later = virtual_mode.is_some()
+        && !auto_virtual
+        && has_display
+        && crate::capture::virtual_display_is_slow(options.source);
     let shared = Arc::new(Shared::default());
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
     let (ev_tx, mut ev_rx) = tmpsc::unbounded_channel();
@@ -149,8 +162,8 @@ pub async fn run(
             pipeline::Config {
                 source: options.source,
                 target: match virtual_mode {
-                    Some(mode) => Target::Virtual(mode),
-                    None => Target::Display(settings.display),
+                    Some(mode) if !virtual_later => Target::Virtual(mode),
+                    _ => Target::Display(settings.display),
                 },
                 surface: 1,
                 codecs,
@@ -214,14 +227,9 @@ pub async fn run(
         },
     );
 
-    // The display mode chosen by the client, given up when dropped.
+    // The display mode chosen by the client, given up when dropped. Set once
+    // the client has a picture.
     let mut mode_guard: Option<crate::modes::ModeClaim> = None;
-    if let Some(res) = settings
-        .resolution
-        .filter(|_| virtual_mode.is_none() && !input_only)
-    {
-        mode_guard = set_mode(options.source, settings.display, res, &ev_tx_audio);
-    }
     let mut display = settings.display;
     // The client's resolution, applied to whichever display is streamed.
     let mut resolution = settings.resolution.filter(|_| !input_only);
@@ -235,18 +243,15 @@ pub async fn run(
     let mut audio_kbps = 128u32;
     // The host's speakers, muted for the client (`SetMuteHost`).
     let mut mute: Option<oriel_audio::HostMute> = None;
-    let mut audio = if audio_enabled {
-        start_audio(
-            &conn,
-            options.source,
-            settings.audio_device.clone(),
-            audio_kbps,
-            audio_seq.clone(),
-            &ev_tx_audio,
-        )
-    } else {
-        None
-    };
+    // Opened in the background once the client has a picture (it can take
+    // a while): with which device and bitrate, if at all.
+    let mut audio: Option<oriel_audio::Capture> = None;
+    type SoundSettings = (bool, Option<String>, u32);
+    let mut opening_sound: Option<(
+        tokio::task::JoinHandle<Option<oriel_audio::Capture>>,
+        SoundSettings,
+    )> = None;
+    let mut sound_ready = false;
 
     // Input: a dedicated thread owns the injector (Windows wants input
     // injected from a thread attached to the input desktop).
@@ -446,9 +451,64 @@ pub async fn run(
     // Windows resets a monitor's mode when it sleeps or reconnects.
     let mut mode_check = tokio::time::interval(Duration::from_secs(2));
     mode_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first picture was sent, or is not coming soon: time for all that
+    // it does not have to wait for.
+    let mut picture = input_only;
+    let mut settled = false;
+    let settle_by = tokio::time::sleep(SETTLE_BY);
+    tokio::pin!(settle_by);
     let result: Result<()> = async {
         loop {
+            if picture && !settled {
+                settled = true;
+                // These block; the picture is still being sent.
+                let sound = {
+                    let asked = (audio_enabled, audio_device.clone(), audio_kbps);
+                    let (conn, device) = (conn.clone(), audio_device.clone());
+                    let (seq, events) = (audio_seq.clone(), ev_tx_audio.clone());
+                    let source = options.source;
+                    let task = tokio::task::spawn_blocking(move || {
+                        audio_enabled
+                            .then(|| start_audio(&conn, source, device, audio_kbps, seq, &events))
+                            .flatten()
+                    });
+                    (task, asked)
+                };
+                opening_sound = Some(sound);
+                if let Some(mode) = virtual_mode.filter(|_| virtual_later) {
+                    virtual_later = false;
+                    let _ = cmd_tx.send(Cmd::Target(Target::Virtual(mode)));
+                }
+                let mode = {
+                    let (source, events) = (options.source, ev_tx_audio.clone());
+                    let wanted = resolution.filter(|_| virtual_mode.is_none());
+                    tokio::task::spawn_blocking(move || {
+                        let guard = wanted.and_then(|res| set_mode(source, display, res, &events));
+                        // After claiming: the display may be in this mode.
+                        if !input_only {
+                            crate::modes::release_kept();
+                        }
+                        guard
+                    })
+                };
+                mode_guard = mode.await?;
+            }
             tokio::select! {
+                _ = &mut settle_by, if !settled => picture = true,
+                opened = async { (&mut opening_sound.as_mut().expect("checked").0).await },
+                    if opening_sound.is_some() =>
+                {
+                    let asked = opening_sound.take().map(|(_, asked)| asked);
+                    audio = opened?;
+                    sound_ready = true;
+                    // Changed meanwhile.
+                    if asked != Some((audio_enabled, audio_device.clone(), audio_kbps)) {
+                        drop(audio.take());
+                        if audio_enabled {
+                            audio = start_audio(&conn, options.source, audio_device.clone(), audio_kbps, audio_seq.clone(), &ev_tx_audio);
+                        }
+                    }
+                }
                 _ = mode_check.tick() => {
                     if mode_guard.as_ref().is_some_and(|g| g.reapply()) {
                         tracing::info!("display mode set again");
@@ -468,7 +528,8 @@ pub async fn run(
                             && shared.delivery.lock().is_some_and(|(at, report)|
                                 at.elapsed() < Duration::from_millis(300)
                                 && report.queue_us < 25_000);
-                        send_frame(&conn, header, data, &shared, protect).await
+                        send_frame(&conn, header, data, &shared, protect).await;
+                        picture = true;
                     },
                     Some(Event::Surface(info)) => {
                         status.lock().set_codec(conn.stable_id(), info.codec.name());
@@ -552,7 +613,8 @@ pub async fn run(
                         mode_guard = None;
                         display = Some(id);
                         virtual_mode = None;
-                        if let Some(res) = resolution {
+                        virtual_later = false;
+                        if let Some(res) = resolution.filter(|_| settled) {
                             mode_guard = set_mode(options.source, display, res, &ev_tx_audio);
                         }
                         let _ = cmd_tx.send(Cmd::Target(Target::Display(display)));
@@ -568,7 +630,8 @@ pub async fn run(
                         // or to the client's when it is streamed again.
                         mode_guard = None;
                         virtual_mode = mode;
-                        if let (None, Some(res)) = (mode, resolution) {
+                        virtual_later = false;
+                        if let (None, Some(res), true) = (mode, resolution, settled) {
                             mode_guard = set_mode(options.source, display, res, &ev_tx_audio);
                         }
                         let _ = cmd_tx.send(match mode {
@@ -596,8 +659,13 @@ pub async fn run(
                         if let (Some(m), Some((width, height))) = (virtual_mode, resolution) {
                             let mode = VirtualMode { width, height, ..m };
                             virtual_mode = Some(mode);
-                            let _ = cmd_tx.send(Cmd::VirtualMode(mode));
+                            if !virtual_later {
+                                let _ = cmd_tx.send(Cmd::VirtualMode(mode));
+                            }
                         }
+                    }
+                    Some(ClientMsg::SetResolution { resolution: res }) if !settled => {
+                        resolution = res;
                     }
                     Some(ClientMsg::SetResolution { resolution: res }) => {
                         resolution = res;
@@ -630,7 +698,7 @@ pub async fn run(
                     }
                     Some(ClientMsg::SetAudioDevice { id }) => {
                         audio_device = id;
-                        if audio_enabled {
+                        if audio_enabled && sound_ready {
                             // Stop the old capture before opening the new one.
                             drop(audio.take());
                             audio = start_audio(&conn, options.source, audio_device.clone(), audio_kbps, audio_seq.clone(), &ev_tx_audio);
@@ -639,7 +707,7 @@ pub async fn run(
                     Some(ClientMsg::SetAudio { enabled }) => {
                         audio_enabled = enabled && !input_only;
                         drop(audio.take());
-                        if audio_enabled {
+                        if audio_enabled && sound_ready {
                             audio = start_audio(&conn, options.source, audio_device.clone(), audio_kbps, audio_seq.clone(), &ev_tx_audio);
                         }
                     }
@@ -648,7 +716,7 @@ pub async fn run(
                         let kbps = kbps.clamp(6, 510);
                         if kbps != audio_kbps {
                             audio_kbps = kbps;
-                            if audio_enabled {
+                            if audio_enabled && sound_ready {
                                 drop(audio.take());
                                 audio = start_audio(&conn, options.source, audio_device.clone(), audio_kbps, audio_seq.clone(), &ev_tx_audio);
                             }
@@ -693,8 +761,17 @@ pub async fn run(
     // Stop sound first: waiting for the pipeline below can take a while,
     // and a capture left running overlapped the next session's.
     drop(audio.take());
+    if let Some((opening, _)) = opening_sound.take() {
+        let _ = opening.await;
+    }
     let _ = mute.take();
-    drop(mode_guard);
+    // Unless this host ended the session: someone there wants it back.
+    match mode_guard {
+        Some(claim) if conn.close_reason() != Some(quinn::ConnectionError::LocallyClosed) => {
+            crate::modes::keep(claim)
+        }
+        guard => drop(guard),
+    }
     drop(ev_rx);
     input_task.abort();
     ctl_task.abort();

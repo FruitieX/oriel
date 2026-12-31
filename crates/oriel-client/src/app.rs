@@ -144,6 +144,48 @@ pub enum ViewerExit {
     Reconnect(Box<ViewerOptions>),
 }
 
+/// A viewer's window, hidden, and its renderer: made while the connection is
+/// still being opened, since both take a while.
+pub struct Prepared {
+    window: Arc<Window>,
+    renderer: Renderer,
+}
+
+impl Prepared {
+    pub fn new(event_loop: &ActiveEventLoop, options: &ViewerOptions) -> Result<Self> {
+        let window = Arc::new(
+            event_loop.create_window(window_attributes(&options.target).with_visible(false))?,
+        );
+        let low_latency = options.config.effective(Some(&options.target)).low_latency;
+        let renderer = Renderer::new(window.clone(), low_latency)?;
+        Ok(Self { window, renderer })
+    }
+}
+
+fn window_attributes(host: &str) -> winit::window::WindowAttributes {
+    crate::app_window(Window::default_attributes())
+        .with_title(window_title(host))
+        .with_window_icon(crate::launcher::icon())
+        .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
+}
+
+fn window_title(host: &str) -> String {
+    format!("{host} — oriel")
+}
+
+/// What the renderer offers the decoder. The decoder thread uses it only
+/// while hardware decoding is on (PyroWave decodes on the GPU either way).
+fn interop(renderer: Option<&Renderer>) -> crate::decode::InteropSlot {
+    let slot = crate::decode::InteropSlot::default();
+    #[cfg(zero_copy)]
+    if let Some(renderer) = renderer {
+        *slot.lock() = renderer.interop.clone();
+    }
+    #[cfg(not(zero_copy))]
+    let _ = renderer;
+    slot
+}
+
 /// Show a connected session until it ends.
 pub fn run(
     event_loop: &mut EventLoop<UiEvent>,
@@ -151,6 +193,7 @@ pub fn run(
     paths: &oriel_net::Paths,
     connected: connection::Connected,
     options: ViewerOptions,
+    prepared: Option<Prepared>,
 ) -> Result<ViewerExit> {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
     tracing::info!(host = %connected.host_name, "connected");
@@ -173,9 +216,12 @@ pub fn run(
         rt.handle(),
         connected.conn.clone(),
         connected.ctl,
+        connected.started,
+        interop(prepared.as_ref().map(|p| &p.renderer)),
         &options,
         sink.clone(),
     );
+    connected.timeline.mark("session");
     let mut viewer = Viewer::new(
         session,
         connected.endpoint,
@@ -185,8 +231,10 @@ pub fn run(
             sink,
         },
         options,
+        connected.timeline,
     );
     viewer.frame_pending = frame_pending;
+    viewer.prepared = prepared;
     viewer.adopt_host(HostInfo {
         name: connected.host_name,
         displays: connected.displays,
@@ -228,6 +276,8 @@ fn start_session(
     rt: &tokio::runtime::Handle,
     conn: quinn::Connection,
     ctl: oriel_net::ControlStream,
+    started: bool,
+    interop: crate::decode::InteropSlot,
     options: &ViewerOptions,
     sink: session::Sink,
 ) -> Session {
@@ -243,6 +293,8 @@ fn start_session(
         ctl,
         session::SessionOptions {
             settings: options.settings.clone(),
+            started,
+            interop,
             hardware_decode: options.hardware_decode,
             playback_device: e.playback_device.clone(),
             gamepads: e.gamepads,
@@ -296,6 +348,11 @@ struct Gfx {
 }
 
 struct Viewer {
+    /// Made before connecting; becomes `gfx`.
+    prepared: Option<Prepared>,
+    timeline: crate::timeline::Timeline,
+    /// When the current session started.
+    session_started: Instant,
     /// A frame notice is on its way to the event loop (see `run`).
     frame_pending: Arc<std::sync::atomic::AtomicBool>,
     /// The window cannot be seen (minimized, covered, another Space):
@@ -422,10 +479,14 @@ impl Viewer {
         endpoint: quinn::Endpoint,
         context: Context,
         options: ViewerOptions,
+        timeline: crate::timeline::Timeline,
     ) -> Self {
         let egui_ctx = egui::Context::default();
         crate::theme::style(&egui_ctx);
         Self {
+            prepared: None,
+            timeline,
+            session_started: Instant::now(),
             frame_pending: Default::default(),
             occluded: false,
             next_picture: None,
@@ -626,10 +687,14 @@ impl Viewer {
             &self.context.rt,
             connected.conn,
             connected.ctl,
+            connected.started,
+            interop(self.gfx.as_ref().map(|g| &g.renderer)),
             &self.options,
             self.context.sink.clone(),
         );
         self.endpoint = connected.endpoint;
+        self.timeline = connected.timeline;
+        self.session_started = Instant::now();
         self.adopt_host(HostInfo {
             name: connected.host_name,
             displays: connected.displays,
@@ -641,10 +706,6 @@ impl Viewer {
         self.session
             .focused
             .store(self.focused, std::sync::atomic::Ordering::Relaxed);
-        #[cfg(zero_copy)]
-        if let Some(gfx) = &self.gfx {
-            *self.session.interop.lock() = gfx.renderer.interop.clone();
-        }
         #[cfg(target_os = "macos")]
         {
             self.raw_mouse = Some(raw_mouse(&self.session));
@@ -1224,6 +1285,7 @@ impl Viewer {
         match msg {
             HostMsg::SurfaceStarted(info) => {
                 tracing::info!(?info, "surface started");
+                self.timeline.mark("surface");
                 self.surface = Some(info);
                 self.touch_pointer = None;
                 self.fit_window();
@@ -1301,7 +1363,20 @@ impl Viewer {
             gfx.renderer.resize(size.width, size.height);
             gfx.window.request_redraw();
         }
-        self.sized_window = true;
+        // A host may show the screen as it is first, then switch to the size
+        // asked for: fit the window to that one too.
+        let asked = self
+            .options
+            .settings
+            .virtual_display
+            .map(|m| (m.width, m.height))
+            .or(self.options.settings.resolution);
+        let switching = asked.is_some_and(|size| {
+            self.surface
+                .as_ref()
+                .is_some_and(|s| (s.width, s.height) != size)
+        }) && self.session_started.elapsed() < SWITCH_WITHIN;
+        self.sized_window = !switching;
     }
 
     /// Android's Back opens (or closes) the menu.
@@ -1977,6 +2052,7 @@ impl Viewer {
     }
 
     fn draw(&mut self) {
+        let mut shown = false;
         if let Some(ready) = self.session.frames.take(Instant::now()) {
             // Drops the one kept before.
             self.next_picture = Some(ready.picture);
@@ -1999,12 +2075,16 @@ impl Viewer {
                 self.shown_jitter_ms += (d - self.shown_jitter_ms) / 16.0;
             }
             self.last_shown = Some((now, ready.header.capture_us));
-            self.first_frame.get_or_insert(now);
+            if self.first_frame.is_none() {
+                self.first_frame = Some(now);
+            }
+            self.timeline.mark_at("received", ready.received);
+            self.timeline.mark_at("decoded", ready.decoded);
+            shown = true;
             if self.reconnect.as_ref().is_some_and(|r| r.is_restored()) {
                 self.finish_reconnecting();
             }
             self.frames_presented += 1;
-            let _ = ready.decoded;
         }
         if self.occluded {
             return;
@@ -2073,6 +2153,9 @@ impl Viewer {
         let gfx = self.gfx.as_mut().unwrap();
         if let Err(e) = gfx.renderer.render(viewport, &ctx, output) {
             tracing::error!("render failed: {e:#}");
+        }
+        if shown {
+            self.timeline.finish();
         }
         for action in actions {
             self.apply(action);
@@ -2241,6 +2324,10 @@ enum Action {
 
 /// How long after we moved the pointer the host's idea of where it is may
 /// still be behind.
+/// A host that shows its screen as it is first switches to the size asked
+/// for within this long.
+const SWITCH_WITHIN: Duration = Duration::from_secs(5);
+
 const POINTER_SETTLES: Duration = Duration::from_millis(500);
 
 /// The modifier keys in `down` that are up according to `state`.
@@ -3103,17 +3190,25 @@ impl ApplicationHandler<UiEvent> for Viewer {
         if self.gfx.is_some() {
             return;
         }
-        let attrs = crate::app_window(Window::default_attributes())
-            .with_title(format!("{} — oriel", self.host_name))
-            .with_window_icon(crate::launcher::icon())
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
-        let window = match event_loop.create_window(attrs) {
-            Ok(w) => Arc::new(w),
-            Err(e) => {
-                tracing::error!("cannot create window: {e}");
-                event_loop.exit();
-                return;
+        let (window, renderer) = match self.prepared.take() {
+            Some(Prepared {
+                window,
+                mut renderer,
+            }) => {
+                window.set_title(&window_title(&self.host_name));
+                // Its events went to the start window until now.
+                let size = window.inner_size();
+                renderer.resize(size.width, size.height);
+                (window, Some(renderer))
             }
+            None => match event_loop.create_window(window_attributes(&self.host_name)) {
+                Ok(w) => (Arc::new(w), None),
+                Err(e) => {
+                    tracing::error!("cannot create window: {e}");
+                    event_loop.exit();
+                    return;
+                }
+            },
         };
         if self.in_force.fullscreen {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -3121,7 +3216,11 @@ impl ApplicationHandler<UiEvent> for Viewer {
         // Android: "full screen" hides the status and navigation bars.
         #[cfg(target_os = "android")]
         crate::android::set_immersive(self.in_force.fullscreen);
-        let renderer = match Renderer::new(window.clone(), self.in_force.low_latency) {
+        window.set_visible(true);
+        let renderer = match renderer.map_or_else(
+            || Renderer::new(window.clone(), self.in_force.low_latency),
+            Ok,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("cannot initialise rendering: {e:#}");
@@ -3148,8 +3247,6 @@ impl ApplicationHandler<UiEvent> for Viewer {
         let display = window.display_handle().ok().map(|h| h.as_raw());
         // SAFETY: the display outlives the clipboard (both dropped in `exiting`).
         let clipboard = unsafe { egui_winit::clipboard::Clipboard::new(display) };
-        // The decoder thread uses it only while hardware decoding is on
-        // (PyroWave decodes on the GPU either way).
         #[cfg(zero_copy)]
         {
             *self.session.interop.lock() = renderer.interop.clone();

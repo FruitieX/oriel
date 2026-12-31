@@ -361,6 +361,17 @@ const REFRESH_AFTER: Duration = Duration::from_millis(150);
 /// means no monitor shows the display.
 const NO_PICTURE_AFTER: Duration = Duration::from_secs(4);
 
+/// When to try capturing again, `failing` after the first try. A mode change
+/// refuses it for a few hundred milliseconds, during which the picture is
+/// frozen; anything longer (a locked desktop, say) is not in such a hurry.
+fn retry_capture_after(failing: Duration) -> Duration {
+    if failing < Duration::from_millis(1500) {
+        Duration::from_millis(20)
+    } else {
+        (failing / 10).min(Duration::from_secs(1))
+    }
+}
+
 /// A delayed capture can put the slot clock out of phase with refresh
 /// for the rest of the session. Allow a fresh picture to use the next
 /// slot early, but keep charging one full interval per frame.
@@ -533,7 +544,7 @@ impl Pipeline {
                             self.send(Event::NoPicture)?;
                         }
                     }
-                    let delay = Duration::from_millis((100 * failures as u64).min(1000));
+                    let delay = retry_capture_after(started.elapsed());
                     // Another target (the extra display the session asks for
                     // after `Event::NoPicture`, say) is tried at once.
                     let retarget = match self.cmds.recv_timeout(delay) {

@@ -96,7 +96,8 @@ impl Session {
     }
 
     pub fn audio_stats(&self) -> Option<oriel_audio::PlayerStats> {
-        Some(*self.speaker.lock().player.as_ref()?.0.stats.lock())
+        // Locked for as long as the device takes to open.
+        Some(*self.speaker.try_lock()?.player.as_ref()?.0.stats.lock())
     }
 
     /// Forward gamepads (while the window has focus) or not.
@@ -121,6 +122,10 @@ impl Session {
 /// What a session asks for and uses locally.
 pub struct SessionOptions {
     pub settings: StreamSettings,
+    /// `settings` were sent already, when connecting.
+    pub started: bool,
+    /// The renderer's zero-copy decoding, when there is a renderer yet.
+    pub interop: decode::InteropSlot,
     pub hardware_decode: bool,
     /// Local output for the host's sound (`None`: the default device).
     pub playback_device: Option<String>,
@@ -219,27 +224,25 @@ pub fn start(
 ) -> Session {
     let SessionOptions {
         settings,
+        started,
+        interop,
         hardware_decode,
         playback_device,
         gamepads,
         microphone,
         microphone_device,
     } = options;
-    let mut mic = Microphone {
+    let mic = Arc::new(Mutex::new(Microphone {
         conn: conn.clone(),
         device: microphone_device,
         seq: Default::default(),
         capture: None,
-    };
-    if microphone && let Err(e) = mic.set(true) {
-        tracing::warn!("no microphone: {e:#}");
-    }
+    }));
     let _guard = rt.enter();
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ClientMsg>();
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
     let stats = Arc::new(Mutex::new(Stats::default()));
     let frames = decode::FrameSlot::default();
-    let interop = decode::InteropSlot::default();
     let hardware_decode = Arc::new(std::sync::atomic::AtomicBool::new(hardware_decode));
     let decoder = decode::spawn(
         conn.clone(),
@@ -252,14 +255,29 @@ pub fn start(
     );
 
     let speaker = Arc::new(Mutex::new(Speaker { player: None }));
-    if settings.audio
-        && let Err(e) = speaker.lock().set(Some(playback_device))
-    {
-        tracing::warn!("no audio output: {e:#}");
+    // Opening audio devices can take a while; the picture does not wait.
+    let play = settings.audio.then_some(playback_device);
+    if play.is_some() || microphone {
+        let (speaker, mic) = (speaker.clone(), mic.clone());
+        std::thread::Builder::new()
+            .name("oriel-audio-open".into())
+            .spawn(move || {
+                if let Some(device) = play
+                    && let Err(e) = speaker.lock().set(Some(device))
+                {
+                    tracing::warn!("no audio output: {e:#}");
+                }
+                if microphone && let Err(e) = mic.lock().set(true) {
+                    tracing::warn!("no microphone: {e:#}");
+                }
+            })
+            .expect("spawn audio thread");
     }
 
     let ControlStream { mut send, mut recv } = ctl;
-    let _ = ctl_tx.send(ClientMsg::StartStream(settings));
+    if !started {
+        let _ = ctl_tx.send(ClientMsg::StartStream(settings));
+    }
     tokio::spawn(async move {
         while let Some(msg) = ctl_rx.recv().await {
             if write_msg(&mut send, &msg).await.is_err() {
@@ -565,7 +583,10 @@ pub fn start(
                 }
                 Ok(Datagram::Audio { seq, data }) => {
                     audio.1 += 1;
-                    if let Some((p, _)) = &dg_speaker.lock().player {
+                    // Locked while the device opens: that sound is lost.
+                    if let Some(speaker) = dg_speaker.try_lock()
+                        && let Some((p, _)) = &speaker.player
+                    {
                         p.push(seq, data);
                     }
                 }
@@ -601,7 +622,7 @@ pub fn start(
         hardware_decode,
         speaker,
         gamepads: pads,
-        mic: Arc::new(Mutex::new(mic)),
+        mic,
         rt: rt.clone(),
     }
 }
