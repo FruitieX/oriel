@@ -2810,16 +2810,23 @@ fn overlay(ctx: &egui::Context, s: &OverlayState, settings: &mut MenuSettings) -
 
     if s.show_stats != StatsView::Off {
         let width = (ctx.content_rect().width() - 40.0).max(100.0);
-        // An area keeps the width it had, so each view has its own.
-        egui::Area::new(egui::Id::unique("stats").with(s.show_stats == StatsView::Mini))
+        egui::Area::new(egui::Id::unique("stats"))
             .anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 8.0))
-            .default_width(width)
             .interactable(false)
             .show(ctx, |ui| {
+                // An area offers only the width it had: longer text would wrap.
+                ui.set_max_width(width);
                 egui::Frame::popup(ui.style())
                     .fill(egui::Color32::from_black_alpha(170))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(&s.stats_line).monospace().size(11.0));
+                        let text = egui::RichText::new(&s.stats_line).monospace().size(11.0);
+                        let label = egui::Label::new(text);
+                        // One line, however narrow the window.
+                        ui.add(if s.show_stats == StatsView::Mini {
+                            label.extend()
+                        } else {
+                            label
+                        });
                     });
             });
     }
