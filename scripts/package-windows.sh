@@ -30,6 +30,8 @@ makensis -V2 -INPUTCHARSET UTF8 \
   packaging/windows/installer.nsi
 # Windows runs programs from a Samba share only if they are executable here.
 chmod 755 "$setup"
-(cd target/package && zip -qr "../../$portable" oriel)
+# Absolute: target may be a symlink (mbx).
+root=$PWD
+(cd target/package && zip -qr "$root/$portable" oriel)
 (cd dist && sha256sum "$(basename "$setup")" "$(basename "$portable")" > SHA256SUMS.txt)
 ls -l "$setup" "$portable"

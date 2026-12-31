@@ -27,9 +27,14 @@ computer of that account.
   (`oriel-host/src/server.rs`, `report_to_hub`, `hub_trusts`).
 - Clients add the account's hosts to their known hosts
   (`oriel_net::hub::store_devices`), so they show up and connect like paired
-  ones. Connecting tries the known address and every reported address at
-  once, then asks the hub to relay (`oriel-client/src/connection.rs`,
-  `open_any`).
+  ones. Connecting tries the known address and every address in the list
+  last fetched at once, and after 300 ms asks the hub to relay as well; the
+  first to answer with the host's identity wins. The list is refreshed
+  meanwhile, and new addresses are tried too, but nothing waits for it
+  (`oriel-client/src/connection.rs`, `open_any`).
+- The start window shows a host as online as soon as the hub says so or the
+  host itself answers, whichever comes first. The hub counts a device as
+  online for two minutes after its last report.
 
 ## Relaying
 

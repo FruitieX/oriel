@@ -22,7 +22,17 @@ Read [docs/architecture.md](docs/architecture.md) first.
   libraries and everything they load from the Nix store are copied into
   `Contents/Frameworks` (73 of them; two packages share library names,
   those get their package's name as a prefix) and relinked to `@rpath`,
-  and everything is signed ad hoc. License texts go to
+  and everything is signed ad hoc, or with the keychain identity named by
+  `ORIEL_CODESIGN_IDENTITY` (by default one named "oriel local signing",
+  if the keychain has it). macOS ties an ad-hoc build's Screen Recording
+  and Accessibility permissions to its hash, so each install loses them
+  (and drops out of System Settings' lists); with a fixed identity they
+  stay. To make that one, self-signed: `openssl req -x509 -newkey
+  rsa:2048 -nodes -days 3650` with `extendedKeyUsage =
+  critical,codeSigning`, then `security import` the PKCS#12 into the
+  login keychain with `-T /usr/bin/codesign` (no trust setting needed). Resetting an ad-hoc
+  build's permissions takes `tccutil reset PostEvent org.fruitiex.oriel`
+  besides `Accessibility` and `ScreenCapture`. License texts go to
   `Contents/Resources/licenses` (`scripts/third-party-notices.sh`, which
   runs on Linux too). Not notarized: another Mac needs right-click →
   Open the first time. The bundle id `org.fruitiex.oriel` matches the
@@ -30,7 +40,7 @@ Read [docs/architecture.md](docs/architecture.md) first.
 - `scripts/rust-notices.sh PACKAGE OUT TARGET...` writes the license
   notices of the Rust crates in a program (cargo-about: `about.toml`
   lists the accepted licenses, `packaging/notices/rust.hbs` the layout),
-  then of the C code their build scripts compile in (libopus, ring,
+  then of the C code their build scripts compile in (libopus, AWS-LC,
   SQLite, …; add a section there when a new `-sys` crate vendors C). Every
   package ships it as `THIRD-PARTY-NOTICES-RUST.txt` (the Nix packages in
   `share/licenses/<name>`, the APK in `assets/licenses`); CI's checks
@@ -121,6 +131,14 @@ Read [docs/architecture.md](docs/architecture.md) first.
   over JNI (`oriel-client/src/android.rs`, `oriel-android/src/share.rs`);
   the native methods are in `oriel-android/src/app.rs`. Keep the
   signatures in step.
+- Input does not come through winit, which makes touches of mice and drops
+  hovering, wheels, buttons and gamepads: `onCreate` gives up the native
+  input queue, `InputForwarder.kt` takes the activity's events, and
+  `oriel-client/src/android.rs` sends them on as `UiEvent::Input`, as winit
+  events where one exists. Android 16+ reports a mouse's back button only
+  as Back (`InputForwarder.back` tells them apart). Test with virtual
+  hardware: `adb root; adb shell uinput -` takes JSON commands (`register`,
+  `delay`, `inject`) for a keyboard, mouse or gamepad.
 - Push wake-ups (`Push.kt`) need the Firebase config from
   `google-services.json` (`ORIEL_GOOGLE_SERVICES_JSON` or
   `android/app/google-services.json`, not in git; `android-release.sh`
@@ -153,6 +171,11 @@ Read [docs/architecture.md](docs/architecture.md) first.
   The emulator's UDP forwarding (`adb emu redir add udp:…`) carries plain
   datagrams but not oriel's QUIC: test a shared phone from the emulator's
   own client (pair with 127.0.0.1), or on a real phone.
+  On a busy machine its software rendering stalls the app for up to a
+  second, which breaks gestures timed by the clock (long press, tap then
+  drag): shrink the screen first (`adb shell wm size 432x960; adb shell wm
+  density 168`, then restart the app). A `--test-pattern` host logs the
+  input it receives with `ORIEL_LOG=oriel_host::capture::test_pattern=debug`.
   Shut the emulator down afterwards (`adb emu kill`).
 - Logs: `adb logcat -s oriel` (tracing, debug level in debug builds).
 
@@ -171,6 +194,23 @@ Read [docs/architecture.md](docs/architecture.md) first.
   `ORIEL_DEBUG_DIALOG=settings[-<tab>]` or `host-settings[-<tab>]` (the
   first paired host) opens the settings on a tab, and
   `ORIEL_DEBUG_LAUNCHER_SIZE=420x400` sizes the start window.
+  `ORIEL_DEBUG_UPDATE=1` shows the Windows-only update section elsewhere.
+- On Linux, run `SCENARIO=loss scripts/test-mobile.sh` inside the dev
+  shell for a headless 1080p60 H.264 stream in a private network namespace
+  (requires unprivileged user namespaces and netem). Other scenarios are
+  `lan` (1 Gbit/s, 2 ms RTT), `clean`, `jitter`, `drop` (50 → 5 → 50 Mbit/s) and `outage` (250 ms).
+  Use a release build with `ORIEL_BIN=target/release/oriel` or optimize
+  test pattern rendering with
+  `mbx build -p oriel --config profile.dev.package.oriel-host.opt-level=3`.
+  Check host capture and encode times before attributing stutter to the
+  link. `ORIEL_HEADLESS_SMOOTHING=off` disables automatic playout.
+  Compare with `SCENARIO=lan scripts/test-mobile.sh --low-latency`.
+  Headless timings exclude the actual window and display.
+- Time to the first picture: `scripts/test-connect.sh` (same requirements,
+  a release build, `RTT_MS=40` for a slower link) fails over `MAX_MS`. It has
+  no window, sound, hub or display mode change, which cost the most: for
+  those read the client's "first picture after … ms" log line on real
+  machines. A busy machine easily doubles the numbers.
 - Bad networks on one machine: the client's `ORIEL_DEBUG_LIMIT_KBPS=N`
   emulates a slow link (automatic bitrate should cut within a second),
   `ORIEL_DEBUG_JITTER_MS=N` holds up every third frame (compare Smoothness

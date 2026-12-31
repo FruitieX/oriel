@@ -37,6 +37,7 @@ pub struct Config {
     pub pyrowave_kbps: u32,
     /// Adapt the bitrate to the network, up to `bitrate_kbps`.
     pub auto_bitrate: bool,
+    pub low_latency: bool,
     pub rate_sensitivity: oriel_proto::RateSensitivity,
 }
 
@@ -54,6 +55,7 @@ pub enum Cmd {
     GraphicsCapture(bool),
     Bitrate(u32),
     AutoBitrate(bool),
+    LowLatency(bool),
     RateSensitivity(oriel_proto::RateSensitivity),
     MaxFps(u32),
     PyroWaveBitrate(u32),
@@ -120,6 +122,23 @@ pub struct Shared {
     /// This surface's part of the session's video lately, per mille. What
     /// the client says about the link is about all surfaces together.
     pub share_permille: AtomicU64,
+    /// When recent frames were sent, and how long they took to be decoded.
+    acks: Mutex<AckTimes>,
+}
+
+/// Times from sending a frame to the client's decode acknowledgement:
+/// the network and the client's decoder together. Hardware decoders take
+/// a few milliseconds and may hold a frame or two, which the round trip
+/// alone does not show.
+#[derive(Default)]
+struct AckTimes {
+    /// Frame and when it was sent (µs since `epoch`), oldest first.
+    sent: std::collections::VecDeque<(u64, u64)>,
+    /// The shortest time in this window and the one before (µs; 0 = none):
+    /// the decoder's own delay, without frames queueing behind each other.
+    window_start: Option<Instant>,
+    shortest: u64,
+    shortest_before: u64,
 }
 
 impl Default for Shared {
@@ -141,6 +160,7 @@ impl Default for Shared {
             geometry: Mutex::new(Geometry::default()),
             sent_bytes: AtomicU64::new(0),
             share_permille: AtomicU64::new(1000),
+            acks: Mutex::new(AckTimes::default()),
         }
     }
 }
@@ -153,9 +173,54 @@ impl Shared {
             return;
         }
         if self.decoded_below.fetch_max(seq + 1, Ordering::Relaxed) <= seq {
-            self.last_decoded_us
-                .store(self.epoch.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let now = self.epoch.elapsed().as_micros() as u64;
+            self.last_decoded_us.store(now, Ordering::Relaxed);
+            let mut acks = self.acks.lock();
+            let mut took = None;
+            while let Some(&(sent_seq, at)) = acks.sent.front() {
+                if sent_seq > seq {
+                    break;
+                }
+                if sent_seq == seq {
+                    took = Some(now.saturating_sub(at).max(1));
+                }
+                acks.sent.pop_front();
+            }
+            if let Some(took) = took {
+                if acks
+                    .window_start
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                {
+                    acks.window_start = Some(Instant::now());
+                    acks.shortest_before = acks.shortest;
+                    acks.shortest = 0;
+                }
+                if acks.shortest == 0 || took < acks.shortest {
+                    acks.shortest = took;
+                }
+            }
         }
+    }
+
+    /// Frame `seq` goes to the client now.
+    fn sending(&self, seq: u64) {
+        let mut acks = self.acks.lock();
+        if acks.sent.len() >= 64 {
+            acks.sent.pop_front();
+        }
+        acks.sent
+            .push_back((seq, self.epoch.elapsed().as_micros() as u64));
+    }
+
+    /// How long a frame takes at least, lately, from being sent to being
+    /// decoded by the client.
+    fn decode_latency(&self) -> Option<Duration> {
+        let acks = self.acks.lock();
+        [acks.shortest, acks.shortest_before]
+            .into_iter()
+            .filter(|&us| us > 0)
+            .min()
+            .map(Duration::from_micros)
     }
 
     fn set_blocked(&self, blocked: bool) {
@@ -312,8 +377,39 @@ const REFRESH_AFTER: Duration = Duration::from_millis(150);
 /// means no monitor shows the display.
 const NO_PICTURE_AFTER: Duration = Duration::from_secs(4);
 
-/// A quarter second of streaming, for automatic bitrate.
-struct Quarter {
+/// When to try capturing again, `failing` after the first try. A mode change
+/// refuses it for a few hundred milliseconds, during which the picture is
+/// frozen; anything longer (a locked desktop, say) is not in such a hurry.
+fn retry_capture_after(failing: Duration) -> Duration {
+    if failing < Duration::from_millis(1500) {
+        Duration::from_millis(20)
+    } else {
+        (failing / 10).min(Duration::from_secs(1))
+    }
+}
+
+/// A delayed capture can put the slot clock out of phase with refresh
+/// for the rest of the session. Allow a fresh picture to use the next
+/// slot early, but keep charging one full interval per frame.
+fn earliest_slot(due: Instant, interval: Duration, low_latency: bool) -> Instant {
+    let early = if low_latency {
+        interval.min(Duration::from_secs(1) / 60).max(interval / 4)
+    } else {
+        interval / 4
+    };
+    due.checked_sub(early).unwrap_or(due)
+}
+
+/// Cover the decode round trip plus one slot for ACK timing. Normal
+/// mode allows one more slot for jitter. Never force stop-and-wait.
+fn frame_limit(latency: Duration, interval: Duration, low_latency: bool) -> u64 {
+    let spare = if low_latency { 1 } else { 2 };
+    let slots = latency.as_nanos().div_ceil(interval.as_nanos());
+    (slots + spare).clamp(2, 16) as u64
+}
+
+/// A short window of streaming, for automatic bitrate.
+struct RateWindow {
     start: Instant,
     captured: u32,
     encoded: u32,
@@ -324,7 +420,7 @@ struct Quarter {
     congestion_events: u64,
 }
 
-impl Quarter {
+impl RateWindow {
     fn new(shared: &Shared) -> Self {
         Self {
             start: Instant::now(),
@@ -344,12 +440,11 @@ impl Quarter {
         let sent = shared.sent_packets.load(Ordering::Relaxed) - self.sent_packets;
         let lost = shared.lost_packets.load(Ordering::Relaxed) - self.lost_packets;
         let events = shared.congestion_events.load(Ordering::Relaxed) - self.congestion_events;
-        // Reports come every 100 ms while frames arrive; an old one is
-        // about another moment.
+        // Count each delivery report at most once towards persistence.
         let delivery = shared
             .delivery
             .lock()
-            .filter(|(at, _)| at.elapsed() < Duration::from_millis(500))
+            .filter(|(at, _)| *at >= self.start)
             .map(|(_, mut r)| {
                 let share = shared.share_permille.load(Ordering::Relaxed);
                 r.delivered_kbps = (r.delivered_kbps as u64 * share / 1000) as u32;
@@ -472,7 +567,7 @@ impl Pipeline {
                             self.send(Event::NoPicture)?;
                         }
                     }
-                    let delay = Duration::from_millis((100 * failures as u64).min(1000));
+                    let delay = retry_capture_after(started.elapsed());
                     // Another target (the extra display the session asks for
                     // after `Event::NoPicture`, say) is tried at once.
                     let retarget = match self.cmds.recv_timeout(delay) {
@@ -629,8 +724,7 @@ impl Pipeline {
     ) -> Result<Flow> {
         let interval = Duration::from_secs(1) / self.config.max_fps.max(1);
         let (width, height) = cap.size();
-        // When the next frame is due. Frames may go up to a quarter interval
-        // early (capture jitter) without raising the average rate.
+        // The frame-rate clock advances independently of early sends.
         let mut next_due = Instant::now();
         let mut capture_time = Instant::now();
         let mut has_frame = false;
@@ -651,9 +745,13 @@ impl Pipeline {
         let mut window_captured = 0u32;
         let mut window_encoded = 0u32;
         let mut window_blocked = false;
+        // Held back on the client (slot checks), and the longest gap between
+        // frames sent, for the once-a-second debug line.
+        let mut window_held = 0u32;
+        let mut window_gap = Duration::ZERO;
+        let mut last_sent = Instant::now();
         let mut slow_windows = 0;
-        // Automatic bitrate looks at quarter seconds.
-        let mut quarter = Quarter::new(&self.shared);
+        let mut rate_window = RateWindow::new(&self.shared);
         // What the encoder runs at, and when it was last reopened for that.
         let mut enc_kbps = self.video_kbps(*bitrate);
         let mut reopened = Instant::now();
@@ -675,6 +773,7 @@ impl Pipeline {
                                 *enc = new;
                                 force_key = true;
                             }
+                            enc_kbps = kbps;
                         }
                     }
                     Cmd::Bitrate(_) => {}
@@ -692,9 +791,11 @@ impl Pipeline {
                                 *enc = new;
                                 force_key = true;
                             }
+                            enc_kbps = kbps;
                         }
                     }
                     Cmd::AutoBitrate(_) => {}
+                    Cmd::LowLatency(enabled) => self.config.low_latency = enabled,
                     Cmd::RateSensitivity(sensitivity) => {
                         self.config.rate_sensitivity = sensitivity;
                         self.rate.set_sensitivity(sensitivity);
@@ -754,7 +855,7 @@ impl Pipeline {
             }
 
             let now = Instant::now();
-            let next_slot = next_due.checked_sub(interval / 4).unwrap_or(next_due);
+            let next_slot = earliest_slot(next_due, interval, self.config.low_latency);
             let timeout = if blocked {
                 Duration::from_millis(1)
             } else if has_frame && (dirty || force_key) {
@@ -778,7 +879,7 @@ impl Pipeline {
                     };
                     capture_time = Instant::now();
                     window_captured += 1;
-                    quarter.captured += 1;
+                    rate_window.captured += 1;
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -831,10 +932,10 @@ impl Pipeline {
                 }
             }
 
-            if quarter.start.elapsed() >= Duration::from_millis(250) {
-                let mut sample = quarter.sample(&self.shared, self.config.max_fps, self.rtt());
+            if rate_window.start.elapsed() >= Duration::from_millis(100) {
+                let mut sample = rate_window.sample(&self.shared, self.config.max_fps, self.rtt());
                 sample.encoder_kbps = enc_kbps;
-                quarter = Quarter::new(&self.shared);
+                rate_window = RateWindow::new(&self.shared);
                 if self.config.auto_bitrate && codec != Codec::PyroWave {
                     if let Some((kbps, cause)) = self.rate.update(Instant::now(), sample) {
                         if let Some(cause) = cause {
@@ -847,7 +948,7 @@ impl Pipeline {
                     // be reopened may not be yet.
                     let kbps = self.rate.target_kbps().min(*bitrate);
                     if kbps != enc_kbps {
-                        if enc.set_bitrate(kbps) {
+                        if enc.set_bitrate_limited(kbps, kbps < *bitrate) {
                             enc_kbps = kbps;
                         } else {
                             // Reopening costs a keyframe: only for real cuts,
@@ -877,6 +978,20 @@ impl Pipeline {
                     && wanted >= 10
                     && (window_encoded as f64) < wanted as f64 * 0.75;
                 let ratio = window_encoded as f64 / wanted.max(1) as f64;
+                tracing::debug!(
+                    captured = window_captured,
+                    sent = window_encoded,
+                    wanted,
+                    held = window_held,
+                    longest_gap_ms = window_gap.as_millis() as u64,
+                    decode_latency_ms = self
+                        .shared
+                        .decode_latency()
+                        .map_or(0.0, |d| d.as_secs_f64() * 1000.0),
+                    "frames in the last second"
+                );
+                window_held = 0;
+                window_gap = Duration::ZERO;
                 let health = oriel_proto::HostHealth {
                     sent_fps: window_encoded.min(u16::MAX as u32) as u16,
                     wanted_fps: wanted.min(u16::MAX as u32) as u16,
@@ -923,14 +1038,28 @@ impl Pipeline {
             if !(has_frame && (dirty || force_key || refresh)) || Instant::now() < next_slot {
                 continue;
             }
-            let rtt = self.rtt();
-            let limit = (rtt.as_secs_f64() / interval.as_secs_f64()).ceil() as u64 + 2;
-            let held = self.shared.in_flight() >= limit.clamp(2, 16);
+            // Frames on their way, and in the client's decoder: a hardware
+            // decoder's delay counts as much as the network's.
+            // When capacity collapses, RTT can inflate before delivery
+            // reports get back. Growing the window then would pile even
+            // more frames into the queue. The recent minimum decode
+            // turnaround still follows sustained changes of path.
+            let mut rtt = self.rtt();
+            if self.config.auto_bitrate && codec != Codec::PyroWave {
+                let base = self.rate.base_rtt();
+                if !base.is_zero() {
+                    rtt = rtt.min(base);
+                }
+            }
+            let latency = rtt.max(self.shared.decode_latency().unwrap_or_default());
+            let limit = frame_limit(latency, interval, self.config.low_latency);
+            let held = self.shared.in_flight() >= limit;
             self.shared.set_blocked(held);
             if held {
+                window_held += 1;
                 blocked = true;
                 window_blocked = true;
-                quarter.blocked = true;
+                rate_window.blocked = true;
                 continue;
             }
 
@@ -986,6 +1115,7 @@ impl Pipeline {
                 Ok(Some(out)) => {
                     encode_errors = 0;
                     let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
+                    self.shared.sending(seq);
                     let header = FrameHeader {
                         surface: self.config.surface,
                         seq,
@@ -1001,10 +1131,12 @@ impl Pipeline {
                     if force_key && !out.keyframe {
                         tracing::warn!("encoder ignored a keyframe request");
                     }
-                    quarter.bytes += out.data.len() as u64;
+                    rate_window.bytes += out.data.len() as u64;
                     self.send(Event::Frame(header, out.data))?;
+                    window_gap = window_gap.max(last_sent.elapsed());
+                    last_sent = Instant::now();
                     window_encoded += 1;
-                    quarter.encoded += 1;
+                    rate_window.encoded += 1;
                     if refresh {
                         refreshes_left -= 1;
                     }
@@ -1046,6 +1178,31 @@ mod tests {
         s.delivered_below.store(delivered, Ordering::Relaxed);
         s.last_decoded_us.store(1_000_000, Ordering::Relaxed);
         s
+    }
+
+    #[test]
+    fn early_capture_uses_one_slot_without_shifting_the_rate_clock() {
+        let start = Instant::now();
+        let interval = Duration::from_secs(1) / 60;
+        let captured = start + Duration::from_millis(9);
+        let due = start + interval;
+        assert!(earliest_slot(due, interval, false) > captured);
+        assert!(earliest_slot(due, interval, true) <= captured);
+        assert!(earliest_slot(due + interval, interval, true) > captured);
+        assert_eq!(
+            earliest_slot(due + interval * 60, interval, true),
+            start + interval * 60
+        );
+    }
+
+    #[test]
+    fn low_latency_keeps_enough_slots_to_cover_decode() {
+        let interval = Duration::from_millis(16);
+        assert_eq!(frame_limit(Duration::ZERO, interval, true), 2);
+        assert_eq!(frame_limit(Duration::from_millis(3), interval, true), 2);
+        assert_eq!(frame_limit(Duration::from_millis(3), interval, false), 3);
+        assert_eq!(frame_limit(Duration::from_millis(33), interval, true), 4);
+        assert_eq!(frame_limit(Duration::from_secs(1), interval, true), 16);
     }
 
     #[test]

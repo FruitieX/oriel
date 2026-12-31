@@ -82,6 +82,7 @@ impl Surfaces {
             Cmd::MaxFps(fps) => self.config.max_fps = (*fps).clamp(1, 240),
             Cmd::PyroWaveBitrate(kbps) => self.config.pyrowave_kbps = (*kbps).max(10_000),
             Cmd::GraphicsCapture(on) => self.config.graphics_capture = *on,
+            Cmd::LowLatency(on) => self.config.low_latency = *on,
             _ => {}
         }
         for r in self.running.values() {
@@ -130,10 +131,16 @@ impl Surfaces {
     }
 }
 
+/// How long a session waits for its first picture before it changes the
+/// display's mode and starts the sound (a display that is off sends none).
+const SETTLE_BY: Duration = Duration::from_secs(1);
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     conn: quinn::Connection,
     mut ctl: ControlStream,
     client_protocol: u32,
+    has_display: bool,
     options: Arc<HostOptions>,
     test: TestState,
     status: Arc<parking_lot::Mutex<crate::server::HostStatus>>,
@@ -142,7 +149,7 @@ pub async fn run(
         let bytes = read_frame(&mut ctl.recv)
             .await?
             .context("control stream closed by peer")?;
-        let msg = match oriel_proto::decode::<ClientMsg>(&bytes) {
+        let msg = match oriel_proto::decode_client_msg(&bytes) {
             Ok(msg) => msg,
             // Without stream settings there is nothing to stream.
             Err(e) if bytes.first() == Some(&START_STREAM_TAG) => {
@@ -176,9 +183,17 @@ pub async fn run(
         }
     };
     tracing::info!(?settings, "starting stream");
+    // Nothing to capture or encode: only input (and the clipboard,
+    // controllers and microphone) flows.
+    let input_only = settings.input_only;
+    if input_only {
+        status.lock().set_codec(conn.stable_id(), "input only");
+    }
 
     // A virtual monitor replaces the chosen display while set.
-    let mut virtual_mode = settings.virtual_display;
+    let mut virtual_mode = settings.virtual_display.filter(|_| !input_only);
+    // Until the client asks for it (`SetMirror`).
+    crate::capture::set_mirror(options.source, false);
     // Switched to a virtual display because no monitor showed anything.
     let mut auto_virtual = false;
     if virtual_mode.is_some() && !crate::capture::virtual_display_available(options.source) {
@@ -188,12 +203,19 @@ pub async fn run(
         })
         .await?;
     }
-    // Windows has switched the monitors off: go straight to a virtual
-    // display rather than waiting for a picture that does not come (see
-    // `Event::NoPicture`).
+    // Windows has switched the monitors off, or a Mac's lid is closed with
+    // no other display: go straight to a virtual display rather than
+    // waiting for a picture that does not come (see `Event::NoPicture`).
     #[cfg(windows)]
+    let displays_off = crate::win::displays_off();
+    #[cfg(target_os = "macos")]
+    let displays_off = options.source == crate::capture::SourceKind::Auto
+        && crate::mac::lid_closed()
+        && crate::mac::displays().is_empty();
+    #[cfg(any(windows, target_os = "macos"))]
     if virtual_mode.is_none()
-        && crate::win::displays_off()
+        && !input_only
+        && displays_off
         && crate::capture::virtual_display_available(options.source)
     {
         auto_virtual = true;
@@ -206,9 +228,13 @@ pub async fn run(
         tracing::info!(?mode, "the displays are off; using a virtual display");
         virtual_mode = Some(mode);
         ctl.send(&HostMsg::Notice {
-            text: "This computer's monitors are switched off, so it streams an extra \
-                   display instead"
-                .into(),
+            text: if cfg!(windows) {
+                "This computer's monitors are switched off, so it streams an extra display \
+                 instead"
+            } else {
+                "This Mac's lid is closed, so it streams an extra display instead"
+            }
+            .into(),
         })
         .await?;
     }
@@ -227,6 +253,13 @@ pub async fn run(
         tracing::warn!("{text}");
         ctl.send(&HostMsg::Notice { text }).await?;
     }
+    // Changing a display's mode or adding a virtual one takes Windows most
+    // of a second. Stream the display as it is first, and switch once the
+    // client has a picture.
+    let mut virtual_later = virtual_mode.is_some()
+        && !auto_virtual
+        && has_display
+        && crate::capture::virtual_display_is_slow(options.source);
     let (ev_tx, mut ev_rx) = tmpsc::unbounded_channel();
     let ev_tx_audio = ev_tx.clone();
     let mut codecs = settings.codecs.clone();
@@ -235,8 +268,8 @@ pub async fn run(
     }
     let shared = SharedStates::default();
     let target = match virtual_mode {
-        Some(mode) => Target::for_surface(mode, MAIN_SURFACE),
-        None => Target::Display(settings.display),
+        Some(mode) if !virtual_later => Target::for_surface(mode, MAIN_SURFACE),
+        _ => Target::Display(settings.display),
     };
     let mut surfaces = Surfaces {
         running: HashMap::new(),
@@ -261,12 +294,40 @@ pub async fn run(
             // The client turns it on with SetAutoBitrate right after.
             auto_bitrate: false,
             rate_sensitivity: Default::default(),
+            low_latency: false,
         },
         test: test.clone(),
         events: ev_tx,
         stopped: Vec::new(),
     };
-    surfaces.start(MAIN_SURFACE, target);
+    if !input_only {
+        surfaces.start(MAIN_SURFACE, target);
+    }
+    // GNOME injects input through the screen cast's remote desktop session,
+    // which the capturer would otherwise hold. (Its runtime may not be
+    // started or stopped on this one's threads.)
+    #[cfg(target_os = "linux")]
+    let gnome_session = if input_only
+        && options.source == crate::capture::SourceKind::Auto
+        && crate::gnome::GnomeSession::available()
+    {
+        let target = Target::Display(settings.display);
+        match tokio::task::spawn_blocking(move || crate::gnome::GnomeSession::shared(target))
+            .await?
+        {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!("cannot start a GNOME remote desktop session: {e:#}");
+                ctl.send(&HostMsg::Notice {
+                    text: format!("Cannot control this computer: {e:#}"),
+                })
+                .await?;
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let clip_events = ev_tx_audio.clone();
     let clipboard = oriel_clipboard::start(
@@ -279,36 +340,31 @@ pub async fn run(
         },
     );
 
-    // The display mode chosen by the client, given up when dropped.
+    // The display mode chosen by the client, given up when dropped. Set once
+    // the client has a picture.
     let mut mode_guard: Option<crate::modes::ModeClaim> = None;
-    if let Some(res) = settings.resolution.filter(|_| virtual_mode.is_none()) {
-        mode_guard = set_mode(options.source, settings.display, res, &ev_tx_audio);
-    }
     let mut display = settings.display;
     // The client's resolution, applied to whichever display is streamed.
-    let mut resolution = settings.resolution;
+    let mut resolution = settings.resolution.filter(|_| !input_only);
 
     // Continues across device switches, so the client's jitter buffer
     // does not mistake the new packets for stale ones.
     let audio_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let mut audio_enabled = settings.audio;
+    let mut audio_enabled = settings.audio && !input_only;
     let mut audio_device = settings.audio_device.clone();
     // Opus bitrate; clients set it with `SetAudioBitrate`.
     let mut audio_kbps = 128u32;
     // The host's speakers, muted for the client (`SetMuteHost`).
     let mut mute: Option<oriel_audio::HostMute> = None;
-    let mut audio = if settings.audio {
-        start_audio(
-            &conn,
-            options.source,
-            settings.audio_device.clone(),
-            audio_kbps,
-            audio_seq.clone(),
-            &ev_tx_audio,
-        )
-    } else {
-        None
-    };
+    // Opened in the background once the client has a picture (it can take
+    // a while): with which device and bitrate, if at all.
+    let mut audio: Option<oriel_audio::Capture> = None;
+    type SoundSettings = (bool, Option<String>, u32);
+    let mut opening_sound: Option<(
+        tokio::task::JoinHandle<Option<oriel_audio::Capture>>,
+        SoundSettings,
+    )> = None;
+    let mut sound_ready = false;
 
     // Input: a dedicated thread owns the injector (Windows wants input
     // injected from a thread attached to the input desktop).
@@ -334,7 +390,13 @@ pub async fn run(
                     _ => MAIN_SURFACE,
                 };
                 let shared = injector_shared.lock().get(&id).cloned();
-                shared.map(|s| *s.geometry.lock())
+                match shared {
+                    Some(s) => Some(*s.geometry.lock()),
+                    // Input only: nothing is streamed, and nothing here
+                    // depends on where.
+                    None if id == MAIN_SURFACE => Some(Default::default()),
+                    None => None,
+                }
             };
             loop {
                 let event = match injector.next_tick() {
@@ -414,6 +476,8 @@ pub async fn run(
         // The client's microphone, set up when its first packet arrives.
         let mut mic: Option<oriel_audio::Player> = None;
         let mut mic_failed = false;
+        let mut last_log = std::time::Instant::now();
+        let mut lost_at_log = 0;
         while let Ok(bytes) = datagram_conn.read_datagram().await {
             match oriel_proto::decode(&bytes) {
                 Ok(Datagram::Microphone { seq, data }) => {
@@ -442,6 +506,26 @@ pub async fn run(
                     for s in datagram_shared.lock().values() {
                         *s.delivery.lock() = Some((std::time::Instant::now(), report));
                     }
+                }
+                Ok(Datagram::ReceivedDatagrams(received))
+                    if last_log.elapsed() >= Duration::from_secs(10) =>
+                {
+                    let stats = datagram_conn.stats();
+                    // Cumulative counters, not a loss fraction: the client
+                    // sampled earlier and packets can still be in flight.
+                    if stats.path.lost_packets > lost_at_log {
+                        tracing::info!(
+                            sent_udp = stats.udp_tx.datagrams,
+                            received_udp = received,
+                            sent_quic = stats.path.sent_packets,
+                            lost_quic = stats.path.lost_packets,
+                            lost_bytes = stats.path.lost_bytes,
+                            rtt = ?stats.path.rtt,
+                            "stream transport totals"
+                        );
+                        lost_at_log = stats.path.lost_packets;
+                    }
+                    last_log = std::time::Instant::now();
                 }
                 Ok(Datagram::Gamepad { pad, seq, state }) => {
                     let _ = datagram_pads.send(crate::gamepad::Cmd::State { pad, seq, state });
@@ -492,7 +576,7 @@ pub async fn run(
                 let total = state.sent_bytes.load(Ordering::Relaxed);
                 let (before, lately) = sent.entry(*id).or_insert((total, 0.0));
                 // About the last second's.
-                *lately = *lately * 0.75 + total.saturating_sub(*before) as f64;
+                *lately = *lately * 0.95 + total.saturating_sub(*before) as f64;
                 *before = total;
             }
             sent.retain(|id, _| states.iter().any(|(i, _)| i == id));
@@ -517,7 +601,7 @@ pub async fn run(
                     .store(path.congestion_events, Ordering::Relaxed);
                 state.cwnd.store(path.cwnd, Ordering::Relaxed);
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
 
@@ -525,12 +609,74 @@ pub async fn run(
     let mut frames_sent = 0u64;
     // Packets sent and lost so far, for the loss in each health report.
     let mut packets = (0u64, 0u64);
+    // A short loss burst enables protection for the next two seconds.
+    // Avoid adding traffic to an already growing queue.
+    let mut previous_loss = 0;
+    let mut last_loss = None;
     // Windows resets a monitor's mode when it sleeps or reconnects.
     let mut mode_check = tokio::time::interval(Duration::from_secs(2));
     mode_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first picture was sent, or is not coming soon: time for all that
+    // it does not have to wait for.
+    let mut picture = input_only;
+    let mut settled = false;
+    let settle_by = tokio::time::sleep(SETTLE_BY);
+    tokio::pin!(settle_by);
     let result: Result<()> = async {
         loop {
+            if picture && !settled {
+                settled = true;
+                // These block; the picture is still being sent.
+                let sound = {
+                    let asked = (audio_enabled, audio_device.clone(), audio_kbps);
+                    let (conn, device) = (conn.clone(), audio_device.clone());
+                    let (seq, events) = (audio_seq.clone(), ev_tx_audio.clone());
+                    let source = options.source;
+                    let task = tokio::task::spawn_blocking(move || {
+                        audio_enabled
+                            .then(|| start_audio(&conn, source, device, audio_kbps, seq, &events))
+                            .flatten()
+                    });
+                    (task, asked)
+                };
+                opening_sound = Some(sound);
+                if let Some(mode) = virtual_mode.filter(|_| virtual_later) {
+                    virtual_later = false;
+                    surfaces.send(
+                        MAIN_SURFACE,
+                        Cmd::Target(Target::for_surface(mode, MAIN_SURFACE)),
+                    );
+                }
+                let mode = {
+                    let (source, events) = (options.source, ev_tx_audio.clone());
+                    let wanted = resolution.filter(|_| virtual_mode.is_none());
+                    tokio::task::spawn_blocking(move || {
+                        let guard = wanted.and_then(|res| set_mode(source, display, res, &events));
+                        // After claiming: the display may be in this mode.
+                        if !input_only {
+                            crate::modes::release_kept();
+                        }
+                        guard
+                    })
+                };
+                mode_guard = mode.await?;
+            }
             tokio::select! {
+                _ = &mut settle_by, if !settled => picture = true,
+                opened = async { (&mut opening_sound.as_mut().expect("checked").0).await },
+                    if opening_sound.is_some() =>
+                {
+                    let asked = opening_sound.take().map(|(_, asked)| asked);
+                    audio = opened?;
+                    sound_ready = true;
+                    // Changed meanwhile.
+                    if asked != Some((audio_enabled, audio_device.clone(), audio_kbps)) {
+                        drop(audio.take());
+                        if audio_enabled {
+                            audio = start_audio(&conn, options.source, audio_device.clone(), audio_kbps, audio_seq.clone(), &ev_tx_audio);
+                        }
+                    }
+                }
                 _ = mode_check.tick() => {
                     if mode_guard.as_ref().is_some_and(|g| g.reapply()) {
                         tracing::info!("display mode set again");
@@ -543,7 +689,20 @@ pub async fn run(
                         let Some(state) = shared.lock().get(&header.surface).cloned() else {
                             continue;
                         };
-                        send_frame(&conn, header, data, frames_sent, state).await;
+                        let lost = state.lost_packets.load(Ordering::Relaxed);
+                        if lost > previous_loss {
+                            last_loss = Some(std::time::Instant::now());
+                        }
+                        // An added surface starts from 0.
+                        previous_loss = previous_loss.max(lost);
+                        let protect = client_protocol >= oriel_proto::fec::VERSION
+                            && oriel_proto::fec::SIZES.contains(&data.len())
+                            && last_loss.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                            && state.delivery.lock().is_some_and(|(at, report)|
+                                at.elapsed() < Duration::from_millis(300)
+                                && report.queue_us < 25_000);
+                        picture |= header.surface == MAIN_SURFACE;
+                        send_frame(&conn, header, data, frames_sent, state, protect).await;
                         frames_sent += 1;
                     }
                     Some(Event::Surface(info)) => {
@@ -629,6 +788,14 @@ pub async fn run(
                     None | Some(ClientMsg::Bye) => break,
                     Some(ClientMsg::RequestKeyframe) => surfaces.send(MAIN_SURFACE, Cmd::Keyframe),
                     Some(ClientMsg::RequestSurfaceKeyframe { id }) => surfaces.send(id, Cmd::Keyframe),
+                    // No display is streamed.
+                    Some(
+                        ClientMsg::SelectDisplay { .. }
+                        | ClientMsg::SetVirtualDisplay { .. }
+                        | ClientMsg::SetResolution { .. }
+                        | ClientMsg::SetMirror { .. }
+                        | ClientMsg::AddSurface { .. },
+                    ) if input_only => {}
                     Some(ClientMsg::AddSurface { id, source }) => {
                         tracing::info!(id, ?source, "the client adds a display");
                         if let Err(e) = surfaces.add(id, source) {
@@ -650,7 +817,8 @@ pub async fn run(
                         mode_guard = None;
                         display = Some(id);
                         virtual_mode = None;
-                        if let Some(res) = resolution {
+                        virtual_later = false;
+                        if let Some(res) = resolution.filter(|_| settled) {
                             mode_guard = set_mode(options.source, display, res, &ev_tx_audio);
                         }
                         surfaces.send(MAIN_SURFACE, Cmd::Target(Target::Display(display)));
@@ -666,7 +834,8 @@ pub async fn run(
                         // or to the client's when it is streamed again.
                         mode_guard = None;
                         virtual_mode = mode;
-                        if let (None, Some(res)) = (mode, resolution) {
+                        virtual_later = false;
+                        if let (None, Some(res), true) = (mode, resolution, settled) {
                             mode_guard = set_mode(options.source, display, res, &ev_tx_audio);
                         }
                         surfaces.send(MAIN_SURFACE, match mode {
@@ -694,8 +863,13 @@ pub async fn run(
                         if let (Some(m), Some((width, height))) = (virtual_mode, resolution) {
                             let mode = VirtualMode { width, height, ..m };
                             virtual_mode = Some(mode);
-                            surfaces.send(MAIN_SURFACE, Cmd::VirtualMode(mode));
+                            if !virtual_later {
+                                surfaces.send(MAIN_SURFACE, Cmd::VirtualMode(mode));
+                            }
                         }
+                    }
+                    Some(ClientMsg::SetResolution { resolution: res }) if !settled => {
+                        resolution = res;
                     }
                     Some(ClientMsg::SetResolution { resolution: res }) => {
                         resolution = res;
@@ -712,6 +886,7 @@ pub async fn run(
                         surfaces.set(Cmd::GraphicsCapture(enabled));
                     }
                     Some(ClientMsg::SetAutoBitrate { enabled }) => surfaces.set(Cmd::AutoBitrate(enabled)),
+                    Some(ClientMsg::SetLowLatency { enabled }) => surfaces.set(Cmd::LowLatency(enabled)),
                     Some(ClientMsg::SetRateSensitivity { sensitivity }) => {
                         surfaces.set(Cmd::RateSensitivity(sensitivity));
                     }
@@ -725,16 +900,16 @@ pub async fn run(
                     }
                     Some(ClientMsg::SetAudioDevice { id }) => {
                         audio_device = id;
-                        if audio_enabled {
+                        if audio_enabled && sound_ready {
                             // Stop the old capture before opening the new one.
                             drop(audio.take());
                             audio = start_audio(&conn, options.source, audio_device.clone(), audio_kbps, audio_seq.clone(), &ev_tx_audio);
                         }
                     }
                     Some(ClientMsg::SetAudio { enabled }) => {
-                        audio_enabled = enabled;
+                        audio_enabled = enabled && !input_only;
                         drop(audio.take());
-                        if enabled {
+                        if audio_enabled && sound_ready {
                             audio = start_audio(&conn, options.source, audio_device.clone(), audio_kbps, audio_seq.clone(), &ev_tx_audio);
                         }
                     }
@@ -743,11 +918,14 @@ pub async fn run(
                         let kbps = kbps.clamp(6, 510);
                         if kbps != audio_kbps {
                             audio_kbps = kbps;
-                            if audio_enabled {
+                            if audio_enabled && sound_ready {
                                 drop(audio.take());
                                 audio = start_audio(&conn, options.source, audio_device.clone(), audio_kbps, audio_seq.clone(), &ev_tx_audio);
                             }
                         }
+                    }
+                    Some(ClientMsg::SetMirror { enabled }) => {
+                        crate::capture::set_mirror(options.source, enabled);
                     }
                     Some(ClientMsg::SetMuteHost { enabled }) => {
                         if !enabled {
@@ -787,8 +965,17 @@ pub async fn run(
     // Stop sound first: waiting for the pipeline below can take a while,
     // and a capture left running overlapped the next session's.
     drop(audio.take());
+    if let Some((opening, _)) = opening_sound.take() {
+        let _ = opening.await;
+    }
     let _ = mute.take();
-    drop(mode_guard);
+    // Unless this host ended the session: someone there wants it back.
+    match mode_guard {
+        Some(claim) if conn.close_reason() != Some(quinn::ConnectionError::LocallyClosed) => {
+            crate::modes::keep(claim)
+        }
+        guard => drop(guard),
+    }
     drop(ev_rx);
     input_task.abort();
     ctl_task.abort();
@@ -807,6 +994,8 @@ pub async fn run(
             let _ = t.join();
         }
         let _ = injector.join();
+        #[cfg(target_os = "linux")]
+        drop(gnome_session);
     })
     .await;
     tracing::info!("session ended");
@@ -846,9 +1035,10 @@ fn set_mode(
 async fn send_frame(
     conn: &quinn::Connection,
     header: FrameHeader,
-    data: Vec<u8>,
+    mut data: Vec<u8>,
     index: u64,
     shared: Arc<Shared>,
+    protect: bool,
 ) {
     let mut stream = match conn.open_uni().await {
         Ok(s) => s,
@@ -865,9 +1055,12 @@ async fn send_frame(
         .fetch_add(data.len() as u64, Ordering::Relaxed);
     tokio::spawn(async move {
         let result: Result<()> = async {
-            stream
-                .write_all(&oriel_proto::encode_framed(&header)?)
-                .await?;
+            let protected_size = protect.then_some(data.len());
+            if protect {
+                data.extend_from_slice(&oriel_proto::fec::parity(&data));
+            }
+            let prefix = oriel_proto::fec::header(header, protected_size, crate::host_us())?;
+            stream.write_all(&prefix).await?;
             stream.write_all(&data).await?;
             stream.finish()?;
             shared.written(header.seq);

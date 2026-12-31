@@ -125,6 +125,10 @@
               pkgs.cargo-about
               pkgs.jq
             ];
+            # nixpkgs' cargo setup hook would make the -sys crates link system
+            # libraries; keep the vendored SQLite and AWS-LC that every other
+            # target builds (their notices are in scripts/rust-notices.sh).
+            dontCargoUseSystemLibs = true;
             postInstall = rustNotices "oriel-hub";
             meta.mainProgram = "oriel-hub";
           };
@@ -285,7 +289,7 @@
           # The same for the DLLs scripts/package-windows.sh takes from Nix.
           third-party-meta-windows = pkgs.callPackage ./nix/third-party-meta.nix {
             nixpkgsRev = nixpkgs.rev;
-            roots = with pkgs.pkgsCross.mingwW64; [
+            roots = with pkgs.pkgsCross.mingw-msvcrt-x86_64; [
               (callPackage ./nix/pyrowave.nix { })
               windows.pthreads
             ];
@@ -301,7 +305,7 @@
           isLinux = pkgs.stdenv.hostPlatform.isLinux;
           # Cross-compiling the Windows host is set up on x86_64 Linux only.
           windowsCross = system == "x86_64-linux";
-          mingw = pkgs.pkgsCross.mingwW64;
+          mingw = pkgs.pkgsCross.mingw-msvcrt-x86_64;
           pyrowave = pkgs.callPackage ./nix/pyrowave.nix { };
 
           rust = pkgs.rust-bin.stable.latest.default.override {
@@ -449,7 +453,7 @@
                   ninja
                   glslang
                 ]
-                ++ lib.optionals isLinux [ vulkan-tools ]
+                ++ lib.optionals isLinux [ vulkan-tools iproute2 util-linux ]
                 # The app icon (scripts/package-macos.sh)
                 ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ resvg ]
                 ++ lib.optionals windowsCross [ wineWow64Packages.stable ];
@@ -477,6 +481,9 @@
                 remapPathsHook
                 + lib.optionalString windowsCross ''
                   export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="$CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS $ORIEL_REMAP_RUSTFLAGS"
+                  # winpthreads' headers (sched.h for AWS-LC's jitterentropy);
+                  # the mingw compiler does not search them on its own.
+                  export CFLAGS_x86_64_pc_windows_gnu="-isystem ${mingw.windows.pthreads}/include $CFLAGS"
                   # Prefixed mingw tools (dlltool for windows-rs import libraries).
                   export PATH="$PATH:${mingw.stdenv.cc}/bin:${mingw.stdenv.cc.bintools.bintools}/bin"
                 '';

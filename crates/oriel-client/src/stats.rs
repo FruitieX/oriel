@@ -14,6 +14,7 @@ pub struct Stats {
     pub codec_id: Option<oriel_proto::Codec>,
     pub resolution: (u32, u32),
     pub keyframes: u64,
+    pub repaired: u64,
     /// How much frames' network delay varies (RFC 3550's interarrival
     /// jitter), in ms.
     pub jitter_ms: f32,

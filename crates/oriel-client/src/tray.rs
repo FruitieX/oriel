@@ -12,6 +12,8 @@ use crate::launcher::{HostControl, SharedClient, icon_rgba};
 
 pub enum TrayAction {
     Open,
+    /// See the newer build.
+    Update,
     Kick(usize),
     /// Allow pairing, or stop allowing it.
     TogglePairing,
@@ -33,6 +35,9 @@ pub struct Tray {
     none_item: MenuItem,
     shown_clients: Vec<SharedClient>,
     open: MenuItem,
+    /// Shown only while a newer build is available.
+    update_shown: bool,
+    update: MenuItem,
     share: MenuItem,
     pair: MenuItem,
     log: MenuItem,
@@ -43,6 +48,7 @@ pub struct Tray {
 impl Tray {
     pub fn new(has_log: bool) -> Result<Self> {
         let open = MenuItem::new("Open oriel", true, None);
+        let update = MenuItem::new("", true, None);
         let status = MenuItem::new("Not sharing", false, None);
         let pin = MenuItem::new("", false, None);
         let clients_menu = Submenu::new("Connected clients", true);
@@ -82,6 +88,8 @@ impl Tray {
             none_item,
             shown_clients: Vec::new(),
             open,
+            update_shown: false,
+            update,
             share,
             pair,
             log,
@@ -96,6 +104,8 @@ impl Tray {
             let id: &MenuId = &event.id;
             if id == self.open.id() {
                 out.push(TrayAction::Open);
+            } else if id == self.update.id() {
+                out.push(TrayAction::Update);
             } else if id == self.share.id() {
                 out.push(TrayAction::ToggleSharing);
             } else if id == self.pair.id() {
@@ -113,7 +123,20 @@ impl Tray {
         out
     }
 
-    pub fn update(&mut self, host: Option<&dyn HostControl>) {
+    /// `newer` is the number of a newer build, if there is one.
+    pub fn update(&mut self, host: Option<&dyn HostControl>, newer: Option<u64>) {
+        if let Some(build) = newer {
+            self.update.set_text(format!("Update to build {build}…"));
+        }
+        if newer.is_some() != self.update_shown {
+            // Right below "Open oriel".
+            let _ = if newer.is_some() {
+                self.menu.insert(&self.update, 1)
+            } else {
+                self.menu.remove(&self.update)
+            };
+            self.update_shown = newer.is_some();
+        }
         let (sharing, clients, pin, name) = match host {
             Some(h) => (h.is_running(), h.clients(), h.pairing_pin(), h.host_name()),
             None => (false, Vec::new(), None, String::new()),
@@ -143,7 +166,8 @@ impl Tray {
         if pin.is_some() != self.pin_shown {
             // Right below the status line.
             let _ = if pin.is_some() {
-                self.menu.insert(&self.pin, 3)
+                self.menu
+                    .insert(&self.pin, 3 + usize::from(self.update_shown))
             } else {
                 self.menu.remove(&self.pin)
             };
@@ -173,7 +197,12 @@ impl Tray {
             }
             self.shown_clients = clients;
         }
-        let tooltip = format!("oriel\n{status}");
+        let title = if newer.is_some() {
+            "oriel (update available)"
+        } else {
+            "oriel"
+        };
+        let tooltip = format!("{title}\n{status}");
         if tooltip != self.tooltip {
             let _ = self.icon.set_tooltip(Some(&tooltip));
             self.tooltip = tooltip;

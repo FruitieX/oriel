@@ -24,6 +24,8 @@ pub struct ClientConfig {
     /// How readily automatic bitrate cuts: "quick", "balanced" or
     /// "tolerant" (see [`RATE_SENSITIVITIES`]).
     pub rate_sensitivity: String,
+    /// Bypass smoothing and prefer immediate presentation.
+    pub low_latency: bool,
     /// Hold frames briefly to even out network jitter: "off" (lowest
     /// latency), "auto", or milliseconds.
     pub smoothing: String,
@@ -45,6 +47,17 @@ pub struct ClientConfig {
     pub capture: String,
     /// "auto", "desktop" or "captured".
     pub mouse: String,
+    /// What touches do: "direct", "scroll" or "touchpad" (see
+    /// [`TOUCH_SCHEMES`]).
+    pub touch: String,
+    /// How far the pointer goes in the touchpad scheme.
+    pub touchpad_speed: f32,
+    /// Show mouse buttons on the screen in the touchpad scheme.
+    pub touch_buttons: bool,
+    /// The extra keys touch screens show (see [`crate::keymap::key_row`]).
+    pub key_row: String,
+    /// Show them without the soft keyboard too.
+    pub key_row_always: bool,
     /// Multiplier for horizontal and vertical scroll input.
     pub scroll_speed: f32,
     /// Scroll the other way round.
@@ -63,6 +76,9 @@ pub struct ClientConfig {
     pub autostart: bool,
     /// When started at login, stay in the tray (Windows) or minimized.
     pub start_hidden: bool,
+    /// Look for newer builds now and then (the Windows app, see
+    /// `crate::update`).
+    pub check_updates: bool,
     /// Local output for remote sound (an `oriel_audio::OutputDevice` id);
     /// unset plays on the default device.
     pub playback_device: Option<String>,
@@ -102,6 +118,7 @@ pub struct HostPrefs {
     pub bitrate_kbps: Option<u32>,
     pub auto_bitrate: Option<bool>,
     pub rate_sensitivity: Option<String>,
+    pub low_latency: Option<bool>,
     pub smoothing: Option<String>,
     pub pyrowave_kbps: Option<u32>,
     pub full_chroma: Option<bool>,
@@ -110,6 +127,11 @@ pub struct HostPrefs {
     pub capture: Option<String>,
     pub max_fps: Option<u32>,
     pub mouse: Option<String>,
+    pub touch: Option<String>,
+    pub touchpad_speed: Option<f32>,
+    pub touch_buttons: Option<bool>,
+    pub key_row: Option<String>,
+    pub key_row_always: Option<bool>,
     pub scroll_speed: Option<f32>,
     pub invert_scroll: Option<bool>,
     pub gamepads: Option<bool>,
@@ -132,11 +154,50 @@ pub struct HostPrefs {
     pub audio_device: Option<String>,
     /// Use this window as an extra display of the host, "WIDTHxHEIGHT@HZ".
     pub virtual_display: Option<String>,
-    /// For the "client" resolution: 0.1–1.
+    /// Have the host's own displays mirror the extra display (macOS hosts),
+    /// so its open windows are on it.
+    pub mirror_display: Option<bool>,
+    /// For the "client" resolution: 0.1–1, on screens without their own
+    /// in `resolution_scales`.
     pub resolution_scale: Option<f32>,
+    /// The scale chosen on each of this computer's screens, by
+    /// [`Screen::id`]: a laptop's own screen and a desk's differ.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub resolution_scales: std::collections::BTreeMap<String, f32>,
+    /// Send only input (keyboard, mouse, controllers): no picture or
+    /// sound, for a computer whose own screen is in view.
+    pub input_only: Option<bool>,
     /// Not a setting: the host's operating system as it last said
     /// (`HostMsg::Platform`), so settings for others can be hidden.
     pub platform: Option<String>,
+}
+
+impl HostPrefs {
+    /// The scale of "This screen" on `screen` (a [`Screen::id`]).
+    pub fn scale_on(&self, screen: Option<&str>) -> f32 {
+        let scale = screen
+            .and_then(|s| self.resolution_scales.get(s).copied())
+            .or(self.resolution_scale)
+            .unwrap_or(1.0);
+        scale.clamp(*RESOLUTION_SCALE.start(), *RESOLUTION_SCALE.end())
+    }
+
+    /// Remember the scale for `screen` alone.
+    pub fn set_scale_on(&mut self, screen: Option<&str>, scale: f32) {
+        match screen {
+            Some(s) => {
+                self.resolution_scales.insert(s.to_string(), scale);
+            }
+            None => self.resolution_scale = Some(scale),
+        }
+    }
+
+    fn resolution_on(&self, screen: Option<&str>) -> Resolution {
+        if self.input_only.unwrap_or(false) {
+            return Resolution::Host;
+        }
+        Resolution::parse(self.resolution.as_deref(), self.scale_on(screen))
+    }
 }
 
 /// The settings in force for one host: its overrides over the defaults.
@@ -147,6 +208,7 @@ pub struct Effective {
     pub bitrate_kbps: u32,
     pub auto_bitrate: bool,
     pub rate_sensitivity: String,
+    pub low_latency: bool,
     pub smoothing: String,
     pub pyrowave_kbps: u32,
     pub full_chroma: bool,
@@ -155,6 +217,11 @@ pub struct Effective {
     pub capture: String,
     pub max_fps: u32,
     pub mouse: String,
+    pub touch: String,
+    pub touchpad_speed: f32,
+    pub touch_buttons: bool,
+    pub key_row: String,
+    pub key_row_always: bool,
     /// Multiplier for horizontal and vertical scroll input.
     pub scroll_speed: f32,
     /// Scroll the other way round.
@@ -169,12 +236,26 @@ pub struct Effective {
     pub show_stats: bool,
     pub menu_button: String,
     pub warnings: String,
+    /// The scale is that of an unknown screen: see
+    /// [`ClientConfig::resolution`] for a given one.
     pub resolution: Resolution,
     pub audio_device: Option<String>,
     pub virtual_display: Option<oriel_proto::VirtualMode>,
+    pub mirror_display: bool,
+    /// No picture or sound (see [`HostPrefs::input_only`]): the fields
+    /// above that would ask for them are off, and the mouse is captured.
+    pub input_only: bool,
 }
 
 impl Effective {
+    pub(crate) fn playout(&self) -> crate::playout::Smoothing {
+        if self.low_latency {
+            crate::playout::Smoothing::Off
+        } else {
+            crate::playout::Smoothing::parse(&self.smoothing)
+        }
+    }
+
     pub fn mouse_mode(&self) -> MouseMode {
         match self.mouse.as_str() {
             "desktop" => MouseMode::Absolute,
@@ -198,6 +279,13 @@ pub const MOUSE_MODES: [(&str, &str); 3] = [
     ("auto", "Automatic"),
     ("desktop", "Desktop"),
     ("captured", "Captured (games)"),
+];
+
+/// What touches do (see `crate::touch::Scheme`), as (key, label).
+pub const TOUCH_SCHEMES: [(&str, &str); 3] = [
+    ("direct", "Tap and drag"),
+    ("scroll", "Tap and scroll"),
+    ("touchpad", "Touchpad"),
 ];
 
 /// The `codecs` list stored in client.toml for a choice key.
@@ -249,7 +337,7 @@ pub const CAPTURE_CHOICES: [(&str, &str); 2] = [
 pub const RATE_SENSITIVITIES: [(&str, &str); 3] = [
     ("quick", "Quickly (at any delay)"),
     ("balanced", "Balanced"),
-    ("tolerant", "Tolerantly (mobile data)"),
+    ("tolerant", "Tolerantly (persistent delay)"),
 ];
 
 pub fn rate_sensitivity(key: &str) -> oriel_proto::RateSensitivity {
@@ -263,7 +351,7 @@ pub fn rate_sensitivity(key: &str) -> oriel_proto::RateSensitivity {
 /// Smoothing choices, as (key, label).
 pub const SMOOTHING_CHOICES: [(&str, &str); 8] = [
     ("off", "Off (lowest latency)"),
-    ("auto", "Automatic (as jitter needs)"),
+    ("auto", "Automatic (0–25 ms)"),
     ("10", "10 ms"),
     ("20", "20 ms"),
     ("35", "35 ms"),
@@ -300,6 +388,37 @@ pub fn codec_choice(key: &str) -> (Vec<Codec>, bool) {
     }
 }
 
+/// One of this computer's screens.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screen {
+    /// Names the screen in the config.
+    pub id: String,
+    /// In physical pixels.
+    pub size: (u32, u32),
+}
+
+impl Screen {
+    pub fn new(name: Option<String>, size: (u32, u32)) -> Self {
+        let name = name.unwrap_or_else(|| "screen".into());
+        // macOS names the monitor's model, and Android has one screen
+        // (whose size is the window's). Elsewhere the name is only the
+        // output's, which another monitor can be plugged into: the size
+        // tells most apart, whichever way they are turned.
+        let id = if cfg!(any(target_os = "macos", target_os = "android")) {
+            name
+        } else {
+            format!("{name} {}x{}", size.0.max(size.1), size.0.min(size.1))
+        };
+        Self { id, size }
+    }
+}
+
+impl From<winit::monitor::MonitorHandle> for Screen {
+    fn from(m: winit::monitor::MonitorHandle) -> Self {
+        Self::new(m.name(), m.size().into())
+    }
+}
+
 /// The resolution to ask the host's display for.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Resolution {
@@ -313,13 +432,10 @@ pub enum Resolution {
 pub const RESOLUTION_SCALE: std::ops::RangeInclusive<f32> = 0.1..=1.0;
 
 impl Resolution {
-    pub fn parse(s: Option<&str>, scale: Option<f32>) -> Self {
+    /// `scale` is for the "client" resolution.
+    pub fn parse(s: Option<&str>, scale: f32) -> Self {
         match s {
-            Some("client") => Self::Client(
-                scale
-                    .unwrap_or(1.0)
-                    .clamp(*RESOLUTION_SCALE.start(), *RESOLUTION_SCALE.end()),
-            ),
+            Some("client") => Self::Client(scale),
             Some(s) => parse_resolution(s).map_or(Self::Host, |(w, h)| Self::Fixed(w, h)),
             None => Self::Host,
         }
@@ -359,7 +475,8 @@ impl Default for ClientConfig {
             bitrate_kbps: 50_000,
             auto_bitrate: true,
             rate_sensitivity: "balanced".into(),
-            smoothing: "off".into(),
+            low_latency: false,
+            smoothing: "auto".into(),
             max_fps: 120,
             codecs: vec!["hevc".into(), "h264".into()],
             pyrowave_kbps: 400_000,
@@ -368,6 +485,11 @@ impl Default for ClientConfig {
             encoding: "hardware".into(),
             capture: "duplication".into(),
             mouse: "auto".into(),
+            touch: "direct".into(),
+            touchpad_speed: 1.0,
+            touch_buttons: false,
+            key_row: crate::keymap::DEFAULT_KEY_ROW.into(),
+            key_row_always: false,
             scroll_speed: 1.0,
             invert_scroll: false,
             audio: true,
@@ -379,6 +501,7 @@ impl Default for ClientConfig {
             share: false,
             autostart: false,
             start_hidden: true,
+            check_updates: true,
             playback_device: None,
             gamepads: true,
             menu_button: "full".into(),
@@ -398,6 +521,7 @@ impl ClientConfig {
     pub fn effective(&self, host: Option<&str>) -> Effective {
         let empty = HostPrefs::default();
         let h = host.and_then(|h| self.hosts.get(h)).unwrap_or(&empty);
+        let input_only = h.input_only.unwrap_or(false);
         Effective {
             fullscreen: h.fullscreen.unwrap_or(self.fullscreen),
             codec: h.codec.clone().unwrap_or_else(|| self.codec_key()),
@@ -407,6 +531,7 @@ impl ClientConfig {
                 .rate_sensitivity
                 .clone()
                 .unwrap_or_else(|| self.rate_sensitivity.clone()),
+            low_latency: h.low_latency.unwrap_or(self.low_latency),
             smoothing: h
                 .smoothing
                 .clone()
@@ -417,7 +542,29 @@ impl ClientConfig {
             encoding: h.encoding.clone().unwrap_or_else(|| self.encoding.clone()),
             capture: h.capture.clone().unwrap_or_else(|| self.capture.clone()),
             max_fps: h.max_fps.unwrap_or(self.max_fps),
-            mouse: h.mouse.clone().unwrap_or_else(|| self.mouse.clone()),
+            // Without a picture, absolute positions mean nothing.
+            mouse: if input_only {
+                "captured".into()
+            } else {
+                h.mouse.clone().unwrap_or_else(|| self.mouse.clone())
+            },
+            // Nor do places on the screen.
+            touch: if input_only {
+                "touchpad".into()
+            } else {
+                h.touch.clone().unwrap_or_else(|| self.touch.clone())
+            },
+            touchpad_speed: {
+                let speed = h.touchpad_speed.unwrap_or(self.touchpad_speed);
+                if speed.is_finite() {
+                    speed.clamp(0.25, 4.0)
+                } else {
+                    1.0
+                }
+            },
+            touch_buttons: h.touch_buttons.unwrap_or(self.touch_buttons),
+            key_row: h.key_row.clone().unwrap_or_else(|| self.key_row.clone()),
+            key_row_always: h.key_row_always.unwrap_or(self.key_row_always),
             scroll_speed: {
                 let speed = h.scroll_speed.unwrap_or(self.scroll_speed);
                 if speed.is_finite() {
@@ -428,9 +575,9 @@ impl ClientConfig {
             },
             invert_scroll: h.invert_scroll.unwrap_or(self.invert_scroll),
             gamepads: h.gamepads.unwrap_or(self.gamepads),
-            audio: h.audio.unwrap_or(self.audio),
+            audio: h.audio.unwrap_or(self.audio) && !input_only,
             audio_kbps: h.audio_kbps.unwrap_or(self.audio_kbps),
-            mute_host: h.mute_host.unwrap_or(self.mute_host),
+            mute_host: h.mute_host.unwrap_or(self.mute_host) && !input_only,
             playback_device: device(h.playback_device.as_ref(), &self.playback_device),
             microphone: h.microphone.unwrap_or(self.microphone),
             microphone_device: device(h.microphone_device.as_ref(), &self.microphone_device),
@@ -440,10 +587,24 @@ impl ClientConfig {
                 .clone()
                 .unwrap_or_else(|| self.menu_button.clone()),
             warnings: h.warnings.clone().unwrap_or_else(|| self.warnings.clone()),
-            resolution: Resolution::parse(h.resolution.as_deref(), h.resolution_scale),
+            resolution: h.resolution_on(None),
             audio_device: h.audio_device.clone().filter(|d| !d.is_empty()),
-            virtual_display: h.virtual_display.as_deref().and_then(parse_virtual_mode),
+            virtual_display: h
+                .virtual_display
+                .as_deref()
+                .and_then(parse_virtual_mode)
+                .filter(|_| !input_only),
+            mirror_display: h.mirror_display.unwrap_or(false) && !input_only,
+            input_only,
         }
+    }
+
+    /// The resolution to ask `host` for while its picture is on `screen`
+    /// (a [`Screen::id`]).
+    pub fn resolution(&self, host: &str, screen: Option<&str>) -> Resolution {
+        self.hosts
+            .get(host)
+            .map_or(Resolution::Host, |h| h.resolution_on(screen))
     }
 
     /// The overrides for `host`, created if needed.
@@ -558,6 +719,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn low_latency_preserves_smoothing_and_respects_host_overrides() {
+        use crate::playout::Smoothing;
+        let mut c: ClientConfig = toml::from_str("").unwrap();
+        assert_eq!(c.effective(None).playout(), Smoothing::Auto);
+        c.low_latency = true;
+        c.host_mut("pc").smoothing = Some("35".into());
+        assert_eq!(c.effective(Some("pc")).playout(), Smoothing::Off);
+        c.host_mut("pc").low_latency = Some(false);
+        let c: ClientConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(c.effective(Some("pc")).playout(), Smoothing::parse("35"));
+        assert_eq!(c.effective(Some("other")).playout(), Smoothing::Off);
+    }
+
+    #[test]
     fn host_overrides() {
         let mut c = ClientConfig {
             max_fps: 60,
@@ -596,6 +771,40 @@ mod tests {
     }
 
     #[test]
+    fn each_screen_keeps_its_scale() {
+        let on = |c: &ClientConfig, s| c.resolution("pc", s);
+        let (laptop, desk) = (Some("laptop"), Some("desk"));
+        let mut c = ClientConfig::default();
+        assert_eq!(on(&c, laptop), Resolution::Host);
+        let h = c.host_mut("pc");
+        h.resolution = Some("client".into());
+        h.set_scale_on(laptop, 0.5);
+        assert_eq!(on(&c, laptop), Resolution::Client(0.5));
+        assert_eq!(on(&c, desk), Resolution::Client(1.0));
+        // A scale saved for all screens holds where none was chosen.
+        let h = c.host_mut("pc");
+        h.resolution_scale = Some(0.75);
+        h.max_fps = Some(60);
+        let mut c: ClientConfig = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(on(&c, laptop), Resolution::Client(0.5));
+        assert_eq!(on(&c, desk), Resolution::Client(0.75));
+        assert_eq!(on(&c, None), Resolution::Client(0.75));
+        // Choosing one leaves the other screens alone.
+        c.host_mut("pc").set_scale_on(desk, 1.0);
+        assert_eq!(on(&c, laptop), Resolution::Client(0.5));
+        assert_eq!(on(&c, desk), Resolution::Client(1.0));
+        assert_eq!(on(&c, Some("other")), Resolution::Client(0.75));
+        c.host_mut("pc").input_only = Some(true);
+        assert_eq!(on(&c, laptop), Resolution::Host);
+    }
+
+    #[test]
+    fn a_turned_screen_is_the_same_screen() {
+        let screen = |w, h| Screen::new(Some("DP-1".into()), (w, h));
+        assert_eq!(screen(2560, 1440).id, screen(1440, 2560).id);
+    }
+
+    #[test]
     fn scroll_speed_defaults_and_overrides() {
         let mut c: ClientConfig = toml::from_str("").unwrap();
         assert_eq!(c.effective(Some("pc")).scroll_speed, 1.0);
@@ -609,6 +818,42 @@ mod tests {
             c.host_mut("pc").scroll_speed = Some(stored);
             assert_eq!(c.effective(Some("pc")).scroll_speed, expected);
         }
+    }
+
+    #[test]
+    fn touch_scheme_defaults_and_overrides() {
+        let mut c: ClientConfig = toml::from_str("").unwrap();
+        assert_eq!(c.effective(Some("pc")).touch, "direct");
+        c.touch = "touchpad".into();
+        c.host_mut("pc").touch = Some("scroll".into());
+        c.host_mut("pc").touchpad_speed = Some(100.0);
+        let mut c: ClientConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(c.effective(Some("pc")).touch, "scroll");
+        assert_eq!(c.effective(Some("pc")).touchpad_speed, 4.0);
+        assert_eq!(c.effective(Some("other")).touch, "touchpad");
+        // Without a picture there is nothing to touch.
+        c.host_mut("pc").input_only = Some(true);
+        assert_eq!(c.effective(Some("pc")).touch, "touchpad");
+    }
+
+    #[test]
+    fn key_row_defaults_and_overrides() {
+        let mut c: ClientConfig = toml::from_str("").unwrap();
+        let e = c.effective(Some("pc"));
+        assert_eq!(e.key_row, crate::keymap::DEFAULT_KEY_ROW);
+        assert!(!e.key_row_always && !e.touch_buttons);
+        c.key_row = "Esc F5".into();
+        c.touch_buttons = true;
+        c.host_mut("pc").key_row = Some("Ctrl+C".into());
+        c.host_mut("pc").key_row_always = Some(true);
+        let c: ClientConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        let (pc, other) = (c.effective(Some("pc")), c.effective(Some("other")));
+        assert_eq!((pc.key_row.as_str(), pc.key_row_always), ("Ctrl+C", true));
+        assert_eq!(
+            (other.key_row.as_str(), other.key_row_always),
+            ("Esc F5", false)
+        );
+        assert!(pc.touch_buttons);
     }
 
     #[test]

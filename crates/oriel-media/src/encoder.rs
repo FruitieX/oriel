@@ -257,7 +257,7 @@ impl FfEncoder {
     /// FFmpeg applies a changed bitrate on the next frame for NVENC (on GPUs
     /// that support it, checked at open), Quick Sync and x264; the others
     /// read it only when opened.
-    fn set_bitrate(&mut self, kbps: u32) -> bool {
+    fn set_bitrate(&mut self, kbps: u32, limited: bool) -> bool {
         if !matches!(self.kind, Kind::Nvenc | Kind::Qsv | Kind::X264) {
             return false;
         }
@@ -267,7 +267,10 @@ impl FfEncoder {
             let fps = ctx.framerate.num.max(1) as i64;
             ctx.bit_rate = bit_rate;
             ctx.rc_max_rate = bit_rate;
-            ctx.rc_buffer_size = (bit_rate * 2 / fps).min(i32::MAX as i64) as c_int;
+            // At a network-limited rate keep bursts to about 1.5
+            // frames. Restore the normal two-frame VBV at full quality.
+            let halves = if limited { 3 } else { 4 };
+            ctx.rc_buffer_size = (bit_rate * halves / (2 * fps)).min(i32::MAX as i64) as c_int;
         }
         true
     }
@@ -891,8 +894,13 @@ impl Encoder {
     /// Change the bitrate for the next frames, if this encoder can do that
     /// without reopening (and so without a keyframe).
     pub fn set_bitrate(&mut self, kbps: u32) -> bool {
+        self.set_bitrate_limited(kbps, false)
+    }
+
+    /// As above, tightening the burst budget while network-limited.
+    pub fn set_bitrate_limited(&mut self, kbps: u32, limited: bool) -> bool {
         match &mut self.0 {
-            EncoderInner::Ff(e) => e.set_bitrate(kbps),
+            EncoderInner::Ff(e) => e.set_bitrate(kbps, limited),
             EncoderInner::Pyro(e) => {
                 e.set_bitrate(kbps);
                 true

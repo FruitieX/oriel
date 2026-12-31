@@ -446,8 +446,8 @@ mod tests {
     fn relay_target_prefers_lan_addresses() {
         let host = HostInfo {
             port: 48600,
-            addresses: vec!["100.64.1.2".into(), "192.168.1.166".into()],
+            addresses: vec!["100.64.1.2".into(), "192.168.1.20".into()],
         };
-        assert_eq!(target(&host), Some("192.168.1.166:48600".parse().unwrap()));
+        assert_eq!(target(&host), Some("192.168.1.20:48600".parse().unwrap()));
     }
 }

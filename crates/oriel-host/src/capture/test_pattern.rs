@@ -39,6 +39,7 @@ impl State {
     pub fn apply(&mut self, event: oriel_proto::InputEvent, on: Geometry) {
         use oriel_proto::InputEvent::*;
         self.input_events += 1;
+        tracing::debug!(?event, "input");
         match event {
             MouseMove { x, y, .. } => {
                 self.over = on;

@@ -26,9 +26,10 @@ use winit::{
 };
 
 use crate::{
-    config::{ClientConfig, Effective, Resolution},
+    config::{ClientConfig, Effective, Resolution, Screen},
     connection,
     keymap::{Bindings, Command},
+    reconnect::Reconnect,
     render::{Renderer, Viewport, letterbox},
     session::{self, Session, UiEvent},
 };
@@ -81,6 +82,7 @@ impl ViewerOptions {
                 full_chroma: full_chroma_codecs(e.full_chroma),
                 software_encode: e.encoding == "software",
                 graphics_capture: e.capture == "graphics",
+                input_only: e.input_only,
             },
             hardware_decode: e.decoding != "software",
             config,
@@ -88,6 +90,43 @@ impl ViewerOptions {
             screenshot: None,
         }
     }
+
+    /// With "This screen", ask for `screen`'s size (scaled) from the start,
+    /// for the extra display too: the window is not there yet to say. A
+    /// Windows host would otherwise add its extra display at the saved
+    /// size, then remove it and add it again at this one.
+    pub fn fit_screen(&mut self, screen: Option<&Screen>) {
+        let resolution = self
+            .config
+            .resolution(&self.target, screen.map(|s| s.id.as_str()));
+        if !matches!(resolution, Resolution::Client(_)) {
+            return;
+        }
+        let Some((width, height)) = resolution.size(screen.map(|s| s.size)) else {
+            return;
+        };
+        self.settings.resolution = Some((width, height));
+        if let Some(mode) = &mut self.settings.virtual_display {
+            mode.width = width;
+            mode.height = height;
+        }
+    }
+}
+
+/// The screen a window on `monitor` (or else the primary or only one)
+/// shows on.
+pub fn screen(
+    monitor: Option<winit::monitor::MonitorHandle>,
+    event_loop: &ActiveEventLoop,
+) -> Option<Screen> {
+    monitor
+        .or_else(|| event_loop.primary_monitor())
+        .or_else(|| {
+            let mut all = event_loop.available_monitors();
+            let first = all.next();
+            all.next().is_none().then_some(first).flatten()
+        })
+        .map(Screen::from)
 }
 
 /// Why the viewer window went away.
@@ -97,17 +136,64 @@ pub enum ViewerExit {
     Closed,
     /// The user disconnected from the menu.
     Back,
-    /// The connection ended; `retry` when it was lost rather than closed by
-    /// the host.
-    Lost { reason: String, retry: bool },
+    /// The host ended the session. (A lost connection is made again
+    /// without leaving the viewer.)
+    Lost { reason: String },
+    /// Connect again with these options (a setting the host takes only at
+    /// the start of a session changed).
+    Reconnect(Box<ViewerOptions>),
+}
+
+/// A viewer's window, hidden, and its renderer: made while the connection is
+/// still being opened, since both take a while.
+pub struct Prepared {
+    window: Arc<Window>,
+    renderer: Renderer,
+}
+
+impl Prepared {
+    pub fn new(event_loop: &ActiveEventLoop, options: &ViewerOptions) -> Result<Self> {
+        let window = Arc::new(
+            event_loop.create_window(window_attributes(&options.target).with_visible(false))?,
+        );
+        let low_latency = options.config.effective(Some(&options.target)).low_latency;
+        let renderer = Renderer::new(window.clone(), low_latency)?;
+        Ok(Self { window, renderer })
+    }
+}
+
+fn window_attributes(host: &str) -> winit::window::WindowAttributes {
+    crate::app_window(Window::default_attributes())
+        .with_title(window_title(host))
+        .with_window_icon(crate::launcher::icon())
+        .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
+}
+
+fn window_title(host: &str) -> String {
+    format!("{host} — oriel")
+}
+
+/// What the renderer offers the decoder. The decoder thread uses it only
+/// while hardware decoding is on (PyroWave decodes on the GPU either way).
+fn interop(renderer: Option<&Renderer>) -> crate::decode::InteropSlot {
+    let slot = crate::decode::InteropSlot::default();
+    #[cfg(zero_copy)]
+    if let Some(renderer) = renderer {
+        *slot.lock() = renderer.interop.clone();
+    }
+    #[cfg(not(zero_copy))]
+    let _ = renderer;
+    slot
 }
 
 /// Show a connected session until it ends.
 pub fn run(
     event_loop: &mut EventLoop<UiEvent>,
     rt: &tokio::runtime::Runtime,
+    paths: &oriel_net::Paths,
     connected: connection::Connected,
     options: ViewerOptions,
+    prepared: Option<Prepared>,
 ) -> Result<ViewerExit> {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
     tracing::info!(host = %connected.host_name, "connected");
@@ -126,26 +212,101 @@ pub fn run(
         }
         let _ = proxy.lock().send_event(ev);
     });
-    let e = options.config.effective(Some(&options.target));
-    let session = session::start(
+    let session = start_session(
         rt.handle(),
         connected.conn.clone(),
         connected.ctl,
+        connected.started,
+        interop(prepared.as_ref().map(|p| &p.renderer)),
+        &options,
+        sink.clone(),
+    );
+    connected.timeline.mark("session");
+    let mut viewer = Viewer::new(
+        session,
+        connected.endpoint,
+        Context {
+            rt: rt.handle().clone(),
+            paths: paths.clone(),
+            sink,
+        },
+        options,
+        connected.timeline,
+    );
+    viewer.frame_pending = frame_pending;
+    viewer.prepared = prepared;
+    viewer.adopt_host(HostInfo {
+        name: connected.host_name,
+        displays: connected.displays,
+        codecs: connected.codecs,
+        audio_devices: connected.audio_devices,
+        virtual_display: connected.virtual_display,
+        protocol: connected.host_protocol,
+    });
+    event_loop.run_app_on_demand(&mut viewer)?;
+    viewer.reconnect = None;
+    viewer.session.close();
+    rt.block_on(async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), viewer.endpoint.wait_idle()).await;
+    });
+    viewer.save();
+    Ok(viewer.exit.take().unwrap_or(ViewerExit::Closed))
+}
+
+/// What the viewer needs to connect again.
+struct Context {
+    rt: tokio::runtime::Handle,
+    paths: oriel_net::Paths,
+    sink: session::Sink,
+}
+
+/// What a host says about itself when a connection opens.
+struct HostInfo {
+    name: String,
+    displays: Vec<oriel_proto::DisplayInfo>,
+    codecs: Vec<oriel_proto::Codec>,
+    audio_devices: Vec<oriel_proto::AudioDevice>,
+    virtual_display: bool,
+    protocol: u32,
+}
+
+/// Start streaming over a fresh connection, with all of `options`.
+fn start_session(
+    rt: &tokio::runtime::Handle,
+    conn: quinn::Connection,
+    ctl: oriel_net::ControlStream,
+    started: bool,
+    interop: crate::decode::InteropSlot,
+    options: &ViewerOptions,
+    sink: session::Sink,
+) -> Session {
+    let e = options.config.effective(Some(&options.target));
+    // Android asks the user first (see `Input::Microphone`).
+    #[cfg(target_os = "android")]
+    let microphone = e.microphone && crate::android::microphone_allowed();
+    #[cfg(not(target_os = "android"))]
+    let microphone = e.microphone;
+    let session = session::start(
+        rt,
+        conn,
+        ctl,
         session::SessionOptions {
             settings: options.settings.clone(),
+            started,
+            interop,
             hardware_decode: options.hardware_decode,
             playback_device: e.playback_device.clone(),
             gamepads: e.gamepads,
-            microphone: e.microphone,
+            microphone,
             microphone_device: e.microphone_device.clone(),
         },
-        sink.clone(),
+        sink,
     );
-    session
-        .frames
-        .0
-        .lock()
-        .set_smoothing(crate::playout::Smoothing::parse(&e.smoothing));
+    session.frames.0.lock().set_smoothing(e.playout());
+    if e.low_latency {
+        session.send(ClientMsg::SetLowLatency { enabled: true });
+    }
     // Hosts before protocol 10 skip this.
     session.send(ClientMsg::SetAutoBitrate {
         enabled: e.auto_bitrate,
@@ -157,34 +318,15 @@ pub fn run(
     if e.mute_host {
         session.send(ClientMsg::SetMuteHost { enabled: true });
     }
+    // Hosts before protocol 19 skip this.
+    if e.mirror_display {
+        session.send(ClientMsg::SetMirror { enabled: true });
+    }
     // Hosts before protocol 16 skip this.
     session.send(ClientMsg::SetRateSensitivity {
         sensitivity: crate::config::rate_sensitivity(&e.rate_sensitivity),
     });
-    let mut viewer = Viewer::new(session.clone(), connected.host_name, options);
-    #[cfg(target_os = "macos")]
-    {
-        let s = session.clone();
-        viewer.raw_mouse = Some(crate::rawmouse::RawMouse::new(move |dx, dy| {
-            s.input(InputEvent::MouseMotion { dx, dy })
-        }));
-    }
-    viewer.frame_pending = frame_pending;
-    viewer.sink = Some(sink.clone());
-    viewer.displays = connected.displays;
-    viewer.host_codecs = connected.codecs;
-    viewer.audio_devices = connected.audio_devices;
-    viewer.virtual_ok = connected.virtual_display;
-    viewer.other_protocol = (connected.host_protocol != oriel_proto::PROTOCOL_VERSION)
-        .then_some(connected.host_protocol);
-    event_loop.run_app_on_demand(&mut viewer)?;
-    session.close();
-    rt.block_on(async {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let _ = tokio::time::timeout(Duration::from_secs(1), connected.endpoint.wait_idle()).await;
-    });
-    viewer.save();
-    Ok(viewer.exit.take().unwrap_or(ViewerExit::Closed))
+    session
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +348,11 @@ struct Gfx {
 }
 
 struct Viewer {
+    /// Made before connecting; becomes `gfx`.
+    prepared: Option<Prepared>,
+    timeline: crate::timeline::Timeline,
+    /// When the current session started.
+    session_started: Instant,
     /// A frame notice is on its way to the event loop (see `run`).
     frame_pending: Arc<std::sync::atomic::AtomicBool>,
     /// The window cannot be seen (minimized, covered, another Space):
@@ -218,6 +365,14 @@ struct Viewer {
     /// (110 GB after a while, then seconds of copying on return).
     next_picture: Option<crate::decode::Picture>,
     session: Session,
+    /// Owns the session's connection.
+    endpoint: quinn::Endpoint,
+    context: Context,
+    /// The connection was lost and is being made again.
+    reconnect: Option<Reconnect>,
+    /// Still connected, but nothing comes through since (see `check_link`).
+    stalled: Option<Instant>,
+    sleep: crate::reconnect::SleepWatch,
     host_name: String,
     options: ViewerOptions,
     gfx: Option<Gfx>,
@@ -260,6 +415,13 @@ struct Viewer {
     /// Modifiers latched on the touch key row.
     sticky: [bool; 4],
     gestures: crate::touch::Gestures,
+    /// When the touch being handled happened, if known.
+    touch_time: Option<Instant>,
+    /// Fingers on the mouse buttons shown on the screen.
+    button_touches: HashMap<u64, MouseButton>,
+    /// Touchpad scheme: where we moved the pointer (surface pixels) and
+    /// when. Drawn at once, without waiting for the host.
+    touch_pointer: Option<((f32, f32), Instant)>,
     touch_ui: std::collections::HashSet<u64>,
     pointer_over_ui: bool,
     wheel_px: (f64, f64),
@@ -307,21 +469,36 @@ struct Viewer {
     menu_window: Option<PhysicalSize<u32>>,
     /// Bumped whenever the menu is placed (see `overlay`).
     menu_generation: u32,
-    sink: Option<session::Sink>,
     #[cfg(windows)]
     key_hook: Option<crate::winkeys::KeyboardHook>,
 }
 
 impl Viewer {
-    fn new(session: Session, host_name: String, options: ViewerOptions) -> Self {
+    fn new(
+        session: Session,
+        endpoint: quinn::Endpoint,
+        context: Context,
+        options: ViewerOptions,
+        timeline: crate::timeline::Timeline,
+    ) -> Self {
         let egui_ctx = egui::Context::default();
         crate::theme::style(&egui_ctx);
         Self {
+            prepared: None,
+            timeline,
+            session_started: Instant::now(),
             frame_pending: Default::default(),
             occluded: false,
             next_picture: None,
+            #[cfg(target_os = "macos")]
+            raw_mouse: Some(raw_mouse(&session)),
             session,
-            host_name,
+            endpoint,
+            context,
+            reconnect: None,
+            stalled: None,
+            sleep: Default::default(),
+            host_name: String::new(),
             gfx: None,
             egui_ctx,
             surface: None,
@@ -358,13 +535,17 @@ impl Viewer {
                     .map_or(1.0, |z| z.clamp(1.0, crate::touch::MAX_ZOOM)),
                 offset: (0.0, 0.0),
             },
-            gestures: crate::touch::Gestures::new(24.0),
+            gestures: crate::touch::Gestures::new(
+                24.0,
+                crate::touch::Scheme::parse(&options.config.effective(Some(&options.target)).touch),
+            ),
+            touch_time: None,
+            button_touches: HashMap::new(),
+            touch_pointer: None,
             touch_ui: Default::default(),
             pointer_over_ui: false,
             wheel_px: (0.0, 0.0),
             motion: (0.0, 0.0),
-            #[cfg(target_os = "macos")]
-            raw_mouse: None,
             notices: Vec::new(),
             host_health: None,
             diagnostics: Default::default(),
@@ -375,7 +556,12 @@ impl Viewer {
             last_shown: None,
             shown_jitter_ms: 0.0,
             closed: None,
-            first_frame: None,
+            // No frames come without a picture: count from the start.
+            first_frame: options
+                .config
+                .effective(Some(&options.target))
+                .input_only
+                .then(Instant::now),
             frames_presented: 0,
             latency_ms: 0.0,
             screenshot_taken: false,
@@ -392,11 +578,164 @@ impl Viewer {
             menu_placed: false,
             menu_window: None,
             menu_generation: 0,
-            sink: None,
             #[cfg(windows)]
             key_hook: None,
             options,
         }
+    }
+
+    fn adopt_host(&mut self, host: HostInfo) {
+        self.host_name = host.name;
+        self.displays = host.displays;
+        self.host_codecs = host.codecs;
+        self.audio_devices = host.audio_devices;
+        self.virtual_ok = host.virtual_display;
+        self.other_protocol =
+            (host.protocol != oriel_proto::PROTOCOL_VERSION).then_some(host.protocol);
+    }
+
+    /// What to ask for in a new session that continues this one.
+    fn next_options(&self) -> ViewerOptions {
+        let mut options = ViewerOptions::from_config(
+            &self.options.target,
+            self.config.clone(),
+            self.options.paths.clone(),
+        );
+        options.settings.display = self.display;
+        options.hardware_decode = self.options.hardware_decode;
+        // The command line can name codecs the settings cannot.
+        let chosen = self.options.config.effective(Some(&self.options.target));
+        if chosen.codec == self.in_force.codec {
+            options.settings.codecs = self.options.settings.codecs.clone();
+            options.settings.auto_codec = self.options.settings.auto_codec;
+        }
+        options.screenshot = self.options.screenshot.clone();
+        options.fit_screen(self.screen().as_ref());
+        options
+    }
+
+    /// The picture is dimmed, and input stays here.
+    fn offline(&self) -> bool {
+        self.reconnect.is_some() || self.stalled.is_some()
+    }
+
+    /// Notice a dead link before the connection times out: right after this
+    /// computer slept, or when neither answers nor pictures arrive. It may
+    /// still come back by itself.
+    fn check_link(&mut self) {
+        self.sleep.check();
+        if self.reconnect.is_some() {
+            return;
+        }
+        let pong = *self.session.last_pong.lock();
+        let quiet = |at: Instant| at.elapsed() >= crate::diagnostics::STALLED;
+        let stalled = self.sleep.woke_since(pong)
+            || (quiet(pong) && self.last_shown.is_none_or(|(at, _)| quiet(at)));
+        if stalled == self.stalled.is_some() {
+            return;
+        }
+        if stalled {
+            tracing::info!("no answer from the host");
+            self.release_all();
+            self.stalled = Some(Instant::now());
+        } else {
+            self.stalled = None;
+            self.diagnostics.clear(crate::diagnostics::Issue::Stalled);
+        }
+        self.update_cursor();
+        self.request_redraw();
+    }
+
+    /// The connection was lost: keep the last picture and connect again.
+    fn start_reconnecting(&mut self) {
+        // Nothing to hear or say meanwhile; the devices open again with
+        // the next session.
+        let _ = self.session.set_speaker(None);
+        let _ = self.session.set_microphone(false, None);
+        let since = self.stalled.take().unwrap_or_else(Instant::now);
+        self.reconnect = Some(Reconnect::new(since));
+        self.update_cursor();
+        self.request_redraw();
+    }
+
+    /// Work on a lost connection; carry on with a new one once it is there.
+    fn poll_reconnect(&mut self) {
+        let Some(r) = &mut self.reconnect else { return };
+        if r.overdue() {
+            self.finish_reconnecting();
+            return;
+        }
+        let c = &self.context;
+        if let Some(connected) = r.poll(&c.rt, &c.paths, &self.options.target, &c.sink) {
+            self.resume(connected);
+        }
+    }
+
+    /// Continue in this window with a new connection to the same host.
+    fn resume(&mut self, connected: connection::Connected) {
+        tracing::info!(host = %connected.host_name, "reconnected");
+        // The host's displays may have changed meanwhile.
+        if !connected
+            .displays
+            .iter()
+            .any(|d| Some(d.id) == self.display)
+        {
+            self.display = None;
+        }
+        self.options = self.next_options();
+        self.session = start_session(
+            &self.context.rt,
+            connected.conn,
+            connected.ctl,
+            connected.started,
+            interop(self.gfx.as_ref().map(|g| &g.renderer)),
+            &self.options,
+            self.context.sink.clone(),
+        );
+        self.endpoint = connected.endpoint;
+        self.timeline = connected.timeline;
+        self.session_started = Instant::now();
+        self.adopt_host(HostInfo {
+            name: connected.host_name,
+            displays: connected.displays,
+            codecs: connected.codecs,
+            audio_devices: connected.audio_devices,
+            virtual_display: connected.virtual_display,
+            protocol: connected.host_protocol,
+        });
+        self.session
+            .focused
+            .store(self.focused, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        {
+            self.raw_mouse = Some(raw_mouse(&self.session));
+        }
+        // Cursor ids belong to a session.
+        self.shapes.clear();
+        self.os_cursors.clear();
+        self.egui_cursors.clear();
+        self.host_cursor = None;
+        self.touch_pointer = None;
+        self.applied = None;
+        self.last_move = None;
+        self.sent_resolution = self.options.settings.resolution;
+        self.host_health = None;
+        self.underruns = 0;
+        self.last_shown = None;
+        self.diagnostics.clear(crate::diagnostics::Issue::Stalled);
+        self.diagnosed = Instant::now();
+        match &mut self.reconnect {
+            Some(r) if !self.in_force.input_only => r.restored(),
+            _ => self.finish_reconnecting(),
+        }
+        self.request_redraw();
+    }
+
+    /// The window is live again.
+    fn finish_reconnecting(&mut self) {
+        self.reconnect = None;
+        self.update_cursor();
+        self.request_redraw();
     }
 
     fn window(&self) -> Option<&Arc<Window>> {
@@ -413,7 +752,7 @@ impl Viewer {
     /// the pointer goes to the host when not over the menu, and keys (see
     /// `keys_to_host`).
     fn forwarding(&self) -> bool {
-        self.closed.is_none() && self.focused
+        self.closed.is_none() && !self.offline() && self.focused
     }
 
     /// Keys go to the host except while the menu records a shortcut (it
@@ -457,7 +796,8 @@ impl Viewer {
         )
     }
 
-    /// The window area the picture fits into: above the soft keyboard.
+    /// The window area the picture fits into: above the soft keyboard and
+    /// the touch controls that stay.
     fn video_area(&self) -> Option<(u32, u32)> {
         let gfx = self.gfx.as_ref()?;
         #[allow(unused_mut)]
@@ -465,7 +805,8 @@ impl Viewer {
         #[cfg(target_os = "android")]
         {
             let keyboard = crate::android::insets().keyboard as u32;
-            size.1 = size.1.saturating_sub(keyboard).max(1);
+            let controls = touch_layout(&self.egui_ctx).reserved * self.egui_ctx.pixels_per_point();
+            size.1 = size.1.saturating_sub(keyboard.max(controls as u32)).max(1);
         }
         Some(size)
     }
@@ -477,35 +818,36 @@ impl Viewer {
             .focused
             .store(focused, std::sync::atomic::Ordering::Relaxed);
         if !focused {
+            self.gestures.stop_fling();
             self.release_all();
         }
         self.update_cursor();
     }
 
-    /// Press and release `usage` with the latched modifiers, then release
-    /// the latch.
-    fn tap_key(&mut self, usage: u16) {
-        let mods: Vec<u16> = STICKY
+    /// Press `keys` together with the latched modifiers and let go, then
+    /// release the latch.
+    fn tap_keys(&mut self, keys: &[u16]) {
+        let latched = self.sticky.iter().any(|on| *on);
+        let mut all: Vec<u16> = STICKY
             .iter()
             .zip(self.sticky)
-            .filter(|(_, on)| *on)
+            .filter(|((_, m), on)| *on && !keys.contains(m))
             .map(|((_, m), _)| *m)
             .collect();
-        for &m in &mods {
-            self.session.input(InputEvent::Key {
-                usage: m,
-                down: true,
-            });
+        all.extend(keys);
+        // Windows takes this one only as a request of its own.
+        let held = |i: usize| all.contains(&STICKY[i].1);
+        if held(0) && held(1) && all.contains(&oriel_proto::keys::DELETE) {
+            self.session.input(InputEvent::SecureAttention);
+        } else {
+            for &usage in &all {
+                self.session.input(InputEvent::Key { usage, down: true });
+            }
+            for &usage in all.iter().rev() {
+                self.session.input(InputEvent::Key { usage, down: false });
+            }
         }
-        self.session.input(InputEvent::Key { usage, down: true });
-        self.session.input(InputEvent::Key { usage, down: false });
-        for &m in mods.iter().rev() {
-            self.session.input(InputEvent::Key {
-                usage: m,
-                down: false,
-            });
-        }
-        if !mods.is_empty() {
+        if latched {
             self.sticky = [false; 4];
             self.request_redraw();
         }
@@ -516,28 +858,172 @@ impl Viewer {
     fn handle_touch(&mut self, t: winit::event::Touch) {
         use winit::event::TouchPhase;
         let pos = (t.location.x as f32, t.location.y as f32);
-        let now = Instant::now();
+        let now = self.touch_time.take().unwrap_or_else(Instant::now);
+        let ended = matches!(t.phase, TouchPhase::Ended | TouchPhase::Cancelled);
+        if t.phase == TouchPhase::Started
+            && let Some(button) = self.button_at(pos)
+        {
+            self.gestures.stop_fling();
+            self.button_touches.insert(t.id, button);
+            self.press_on_screen(button, true);
+            return;
+        }
+        if self.button_touches.contains_key(&t.id) {
+            if ended && let Some(button) = self.button_touches.remove(&t.id) {
+                self.press_on_screen(button, false);
+            }
+            return;
+        }
         // A touch that starts on the menu button, a warning or the menu
         // belongs to them.
         if t.phase == TouchPhase::Started
             && !self.gestures.active()
-            && (self.over_ui() || self.menu_open)
+            && (self.menu_open || self.ui_at(pos))
         {
+            self.gestures.stop_fling();
             self.touch_ui.insert(t.id);
         }
         if self.touch_ui.contains(&t.id) {
-            if matches!(t.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            if ended {
                 self.touch_ui.remove(&t.id);
             }
             return;
         }
         let actions = match t.phase {
             TouchPhase::Started => self.gestures.down(t.id, pos, now),
-            TouchPhase::Moved => self.gestures.moved(t.id, pos),
+            TouchPhase::Moved => self.gestures.moved(t.id, pos, now),
             TouchPhase::Ended => self.gestures.up(t.id, now),
             TouchPhase::Cancelled => self.gestures.cancel(),
         };
         self.apply_touch(actions);
+    }
+
+    /// The overlay has something at `pos` (window pixels). egui itself only
+    /// follows the first finger.
+    fn ui_at(&self, pos: (f32, f32)) -> bool {
+        let pos = egui::pos2(pos.0, pos.1) / self.egui_ctx.pixels_per_point();
+        self.egui_ctx
+            .layer_id_at(pos)
+            .is_some_and(|l| l.order != egui::Order::Background)
+    }
+
+    /// The mouse button shown on the screen at `pos` (window pixels).
+    fn button_at(&self, pos: (f32, f32)) -> Option<MouseButton> {
+        if self.menu_open || self.quick_menu_open {
+            return None;
+        }
+        let pos = egui::pos2(pos.0, pos.1) / self.egui_ctx.pixels_per_point();
+        let rects = touch_layout(&self.egui_ctx).buttons?;
+        let i = rects.iter().position(|r| r.contains(pos))?;
+        Some(SCREEN_BUTTONS[i].1)
+    }
+
+    fn press_on_screen(&mut self, button: MouseButton, down: bool) {
+        self.gestures.set_steady(!self.button_touches.is_empty());
+        self.request_redraw();
+        if down && !self.forwarding() {
+            return;
+        }
+        if down {
+            // A tap may still hold it.
+            if !self.buttons_down.insert(button) {
+                self.session.input(InputEvent::MouseButton {
+                    button,
+                    down: false,
+                });
+            }
+        } else if self.button_touches.values().any(|b| *b == button)
+            || !self.buttons_down.remove(&button)
+        {
+            return;
+        }
+        self.session.input(InputEvent::MouseButton { button, down });
+    }
+
+    /// Touchpad scheme: where the pointer is, in surface pixels. Ours while
+    /// it is being moved, else the host's (whose own mouse or programs may
+    /// have moved it since).
+    fn touchpad_pointer(&self) -> Option<(f32, f32)> {
+        if self.gestures.scheme() != crate::touch::Scheme::Touchpad {
+            return None;
+        }
+        let surface = self.surface.as_ref()?;
+        if let Some((pos, at)) = self.touch_pointer
+            && (self.gestures.active()
+                || at.elapsed() < POINTER_SETTLES
+                || !self.host_cursor.is_some_and(|c| c.visible))
+        {
+            return Some(pos);
+        }
+        Some(match self.host_cursor {
+            Some(c) if c.visible => (c.x as f32, c.y as f32),
+            _ => (surface.width as f32 / 2.0, surface.height as f32 / 2.0),
+        })
+    }
+
+    /// Touchpad scheme: move the pointer by finger motion (window pixels).
+    fn move_pointer(&mut self, moved: (f32, f32), speed: f32) {
+        if !self.forwarding() {
+            return;
+        }
+        let ppp = self.egui_ctx.pixels_per_point().max(0.1);
+        let game = self.host_cursor.is_some_and(|c| c.captured);
+        // Games want motion as it is.
+        let gain = if game {
+            1.0
+        } else {
+            crate::touch::gain(speed / ppp)
+        } * self.in_force.touchpad_speed;
+        if self.relative() {
+            // A mouse's units are about points.
+            self.motion.0 += f64::from(moved.0 * gain / ppp * 2.0);
+            self.motion.1 += f64::from(moved.1 * gain / ppp * 2.0);
+            self.send_motion();
+            return;
+        }
+        let (Some((x, y)), Some(vp), Some(window), Some(surface)) = (
+            self.touchpad_pointer(),
+            self.viewport(),
+            self.video_area(),
+            self.surface.as_ref(),
+        ) else {
+            return;
+        };
+        // As far on this screen as the finger moved, so zooming in makes
+        // it more precise.
+        let (w, h) = (surface.width as f32, surface.height as f32);
+        let pos = (
+            (x + moved.0 * gain * w / vp.w).clamp(0.0, w - 1.0),
+            (y + moved.1 * gain * h / vp.h).clamp(0.0, h - 1.0),
+        );
+        let id = surface.id;
+        let fit = letterbox(window, (surface.width, surface.height));
+        self.view.reveal(
+            fit,
+            (window.0 as f32, window.1 as f32),
+            (pos.0 / w, pos.1 / h),
+        );
+        self.touch_pointer = Some((pos, Instant::now()));
+        let (x, y) = (pos.0 as i32, pos.1 as i32);
+        if self.last_move != Some((x, y)) {
+            self.last_move = Some((x, y));
+            self.session
+                .input(InputEvent::MouseMove { surface: id, x, y });
+        }
+        self.request_redraw();
+    }
+
+    /// Send the whole units of `motion`, keeping the rest.
+    fn send_motion(&mut self) {
+        let (dx, dy) = (self.motion.0.trunc(), self.motion.1.trunc());
+        self.motion.0 -= dx;
+        self.motion.1 -= dy;
+        if dx != 0.0 || dy != 0.0 {
+            self.session.input(InputEvent::MouseMotion {
+                dx: dx as i32,
+                dy: dy as i32,
+            });
+        }
     }
 
     fn apply_touch(&mut self, actions: Vec<crate::touch::Action>) {
@@ -558,8 +1044,16 @@ impl Viewer {
                         });
                     }
                 }
+                A::MoveBy { moved, speed } => self.move_pointer(moved, speed),
+                A::Haptic =>
+                {
+                    #[cfg(target_os = "android")]
+                    if self.forwarding() {
+                        crate::android::haptic();
+                    }
+                }
                 A::Button(button, down) => {
-                    if !self.forwarding() {
+                    if !self.forwarding() || self.button_touches.values().any(|b| *b == button) {
                         continue;
                     }
                     if down {
@@ -569,7 +1063,7 @@ impl Viewer {
                     }
                     self.session.input(InputEvent::MouseButton { button, down });
                 }
-                A::Scroll(dx, dy) => self.handle_wheel(MouseScrollDelta::PixelDelta(
+                A::Scroll(dx, dy) => self.send_wheel(MouseScrollDelta::PixelDelta(
                     PhysicalPosition::new(dx as f64, dy as f64),
                 )),
                 A::Pinch { mid, moved, scale } => {
@@ -580,13 +1074,24 @@ impl Viewer {
                         continue;
                     };
                     let fit = letterbox(window, (surface.width, surface.height));
+                    // The touchpad zooms where the pointer is.
+                    let (mid, moved) = match (self.touchpad_pointer(), self.viewport()) {
+                        (Some((x, y)), Some(vp)) => (
+                            (
+                                vp.x + x / surface.width as f32 * vp.w,
+                                vp.y + y / surface.height as f32 * vp.h,
+                            ),
+                            (0.0, 0.0),
+                        ),
+                        _ => (mid, moved),
+                    };
                     let was_zoomed = self.view.zoomed();
                     let rest =
                         self.view
                             .pinch(fit, (window.0 as f32, window.1 as f32), mid, moved, scale);
                     // With the whole picture in view, two fingers scroll.
                     if !was_zoomed && !self.view.zoomed() && (scale - 1.0).abs() < 0.02 {
-                        self.handle_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+                        self.send_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
                             rest.0 as f64,
                             rest.1 as f64,
                         )));
@@ -614,6 +1119,19 @@ impl Viewer {
         }
         self.keys_down.clear();
         self.buttons_down.clear();
+        self.button_touches.clear();
+        self.gestures.set_steady(false);
+    }
+
+    /// Release modifiers whose release never arrived: macOS keeps it to
+    /// itself while it handles a shortcut of its own (Cmd+Ctrl+Shift+4
+    /// selects a part of the screen), without taking the focus away. The
+    /// next event of any kind tells, before it is handled itself.
+    fn release_lost_modifiers(&mut self) {
+        for usage in lost_modifiers(&self.keys_down, self.modifiers) {
+            tracing::debug!(usage, "releasing a modifier let go unseen");
+            self.send_key(usage, false);
+        }
     }
 
     fn set_menu(&mut self, open: bool) {
@@ -622,6 +1140,7 @@ impl Viewer {
         }
         self.menu_open = open;
         self.menu_placed = false;
+        self.gestures.stop_fling();
         self.release_all();
         self.update_cursor();
         self.request_redraw();
@@ -644,7 +1163,11 @@ impl Viewer {
             return;
         };
         if relative != self.grabbed {
-            if relative {
+            #[cfg(target_os = "android")]
+            crate::android::capture_pointer(relative);
+            if relative && cfg!(target_os = "android") {
+                self.motion = (0.0, 0.0);
+            } else if relative {
                 let locked = window
                     .set_cursor_grab(CursorGrabMode::Locked)
                     .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
@@ -664,7 +1187,7 @@ impl Viewer {
         let host_visible = self.host_cursor.is_none_or(|c| c.visible);
         let wanted = if relative {
             AppliedCursor::Hidden
-        } else if self.pointer_over_ui || self.closed.is_some() {
+        } else if self.pointer_over_ui || self.closed.is_some() || self.offline() {
             AppliedCursor::Default
         } else if !host_visible {
             AppliedCursor::Hidden
@@ -676,6 +1199,18 @@ impl Viewer {
         };
         if self.applied == Some(wanted) {
             return;
+        }
+        #[cfg(target_os = "android")]
+        {
+            use crate::android::{Pointer, set_pointer};
+            match wanted {
+                AppliedCursor::Hidden => set_pointer(Pointer::Hidden),
+                AppliedCursor::Default => set_pointer(Pointer::System),
+                AppliedCursor::Remote(id) => match self.shapes.get(&id) {
+                    Some(s) => set_pointer(Pointer::Shape(&s.resized(self.cursor_scale))),
+                    None => set_pointer(Pointer::System),
+                },
+            }
         }
         match wanted {
             AppliedCursor::Hidden => window.set_cursor_visible(false),
@@ -728,7 +1263,11 @@ impl Viewer {
         } else {
             1.0
         };
-        let scale = (vp.w / surface.width.max(1) as f32 / per_pixel).clamp(0.25, 4.0);
+        let mut scale = (vp.w / surface.width.max(1) as f32 / per_pixel).clamp(0.25, 4.0);
+        // As big as the one drawn for touches.
+        if cfg!(target_os = "android") {
+            scale = scale.max(self.egui_ctx.pixels_per_point() * 0.75);
+        }
         if (scale - self.cursor_scale).abs() < 0.02 * self.cursor_scale {
             return;
         }
@@ -746,7 +1285,9 @@ impl Viewer {
         match msg {
             HostMsg::SurfaceStarted(info) => {
                 tracing::info!(?info, "surface started");
+                self.timeline.mark("surface");
                 self.surface = Some(info);
+                self.touch_pointer = None;
                 self.fit_window();
             }
             HostMsg::SurfaceEnded { .. } => self.surface = None,
@@ -822,7 +1363,20 @@ impl Viewer {
             gfx.renderer.resize(size.width, size.height);
             gfx.window.request_redraw();
         }
-        self.sized_window = true;
+        // A host may show the screen as it is first, then switch to the size
+        // asked for: fit the window to that one too.
+        let asked = self
+            .options
+            .settings
+            .virtual_display
+            .map(|m| (m.width, m.height))
+            .or(self.options.settings.resolution);
+        let switching = asked.is_some_and(|size| {
+            self.surface
+                .as_ref()
+                .is_some_and(|s| (s.width, s.height) != size)
+        }) && self.session_started.elapsed() < SWITCH_WITHIN;
+        self.sized_window = !switching;
     }
 
     /// Android's Back opens (or closes) the menu.
@@ -862,12 +1416,20 @@ impl Viewer {
             }
             return;
         }
-        if !self.keys_to_host() || event.repeat {
+        if event.repeat {
             return;
         }
-        let Some(usage) = crate::keymap::physical_usage(event.physical_key) else {
+        if let Some(usage) = crate::keymap::physical_usage(event.physical_key) {
+            self.send_key(usage, pressed);
+        }
+    }
+
+    /// A key of this computer's keyboard, for the host.
+    fn send_key(&mut self, usage: u16, pressed: bool) {
+        // A key the host has down is released whatever happened since.
+        if pressed && !self.keys_to_host() {
             return;
-        };
+        }
         if pressed {
             self.keys_down.insert(usage);
         } else if !self.keys_down.remove(&usage) {
@@ -878,6 +1440,112 @@ impl Viewer {
             usage,
             down: pressed,
         });
+    }
+
+    /// Input from Android's activity, which winit does not deliver.
+    #[cfg(target_os = "android")]
+    fn handle_input(&mut self, event_loop: &ActiveEventLoop, input: crate::android::Input) {
+        use crate::android::Input;
+        let Some(id) = self.window().map(|w| w.id()) else {
+            return;
+        };
+        match input {
+            Input::Touch(touch, at) => {
+                // The mouse pointer is gone while touching.
+                self.pointer = None;
+                self.touch_time = Some(at);
+                self.window_event(event_loop, id, WindowEvent::Touch(touch));
+            }
+            // Here it does what Back does.
+            Input::Window(event)
+                if crate::android::is_mouse_back(&event)
+                    && (self.menu_open || self.quick_menu_open || !self.forwarding()) =>
+            {
+                self.back();
+            }
+            Input::Window(event) => {
+                if matches!(event, WindowEvent::CursorMoved { .. }) {
+                    self.touch_pointer = None;
+                }
+                self.window_event(event_loop, id, event);
+            }
+            Input::Motion(dx, dy) => {
+                if self.relative() {
+                    self.motion.0 += dx;
+                    self.motion.1 += dy;
+                    self.send_motion();
+                }
+            }
+            Input::Key(key) => self.handle_hardware_key(key),
+            Input::Microphone(granted) => {
+                if !self.in_force.microphone {
+                    return;
+                }
+                let result = if granted {
+                    self.session
+                        .set_microphone(true, self.in_force.microphone_device.clone())
+                } else {
+                    Err(anyhow::anyhow!("allow it in Android's settings"))
+                };
+                if let Err(e) = result {
+                    self.notices
+                        .push((format!("Microphone unavailable: {e:#}"), Instant::now()));
+                    self.request_redraw();
+                }
+            }
+        }
+    }
+
+    /// A key of a physical keyboard.
+    #[cfg(target_os = "android")]
+    fn handle_hardware_key(&mut self, key: crate::android::HardwareKey) {
+        self.modifiers = key.modifiers;
+        let typing = self.egui_ctx.text_edit_focused();
+        // The menu's keys. While they go to the host, Tab and Space would
+        // otherwise press the controls on the screen.
+        if (typing || self.menu_open || self.quick_menu_open || !key.down)
+            && let Some(gfx) = &mut self.gfx
+        {
+            key.feed_egui(gfx.egui.egui_input_mut());
+            gfx.window.request_redraw();
+        }
+        if typing {
+            return;
+        }
+        if key.down {
+            self.gestures.stop_fling();
+            let m = key.modifiers;
+            let held = [
+                (m.control_key(), oriel_proto::keys::CONTROL_LEFT),
+                (m.alt_key(), oriel_proto::keys::ALT_LEFT),
+                (m.shift_key(), oriel_proto::keys::SHIFT_LEFT),
+                (m.super_key(), oriel_proto::keys::META_LEFT),
+            ]
+            .into_iter()
+            .filter_map(|(on, usage)| on.then_some(usage))
+            .collect();
+            if let Some(command) = self.shortcuts.find_hid(&held, key.usage) {
+                if !key.repeat {
+                    self.run_command(command);
+                }
+                return;
+            }
+            // As in `handle_key`.
+            if self.menu_open
+                && key.usage == oriel_proto::keys::ESCAPE
+                && m.is_empty()
+                && !self.panel.is_recording()
+                && !self.egui_ctx.any_popup_open()
+            {
+                if !key.repeat {
+                    self.set_menu(false);
+                }
+                return;
+            }
+        }
+        if !key.repeat {
+            self.send_key(key.usage, key.down);
+        }
     }
 
     /// Text and keys from Android's soft keyboard.
@@ -902,7 +1570,7 @@ impl Viewer {
                 TextInput::Text(text) if self.sticky.iter().any(|m| *m) => {
                     for c in text.chars() {
                         match ascii_usage(c) {
-                            Some(usage) => self.tap_key(usage),
+                            Some(usage) => self.tap_keys(&[usage]),
                             None => self.session.input(InputEvent::Text {
                                 text: c.to_string(),
                             }),
@@ -942,7 +1610,7 @@ impl Viewer {
                 }
                 continue;
             }
-            if !self.keys_to_host() {
+            if down && !self.keys_to_host() {
                 continue;
             }
             if down {
@@ -976,7 +1644,11 @@ impl Viewer {
         }
     }
 
-    /// Switch to the next (`step` 1) or previous (-1) host display.
+    /// The screen this window is on.
+    fn screen(&self) -> Option<Screen> {
+        self.window()?.current_monitor().map(Screen::from)
+    }
+
     /// The mode of the monitor this window is on.
     fn monitor_mode(&self) -> Option<VirtualMode> {
         let monitor = self.window()?.current_monitor()?;
@@ -990,6 +1662,7 @@ impl Viewer {
         })
     }
 
+    /// Switch to the next (`step` 1) or previous (-1) host display.
     fn cycle_display(&mut self, step: isize) {
         let n = self.displays.len();
         if n < 2 {
@@ -1064,7 +1737,13 @@ impl Viewer {
     }
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta) {
-        if !self.forwarding() || (!self.relative() && self.over_ui()) {
+        if self.relative() || !self.over_ui() {
+            self.send_wheel(delta);
+        }
+    }
+
+    fn send_wheel(&mut self, delta: MouseScrollDelta) {
+        if !self.forwarding() {
             return;
         }
         let mut speed = f64::from(self.in_force.scroll_speed);
@@ -1092,7 +1771,8 @@ impl Viewer {
 
     /// The overlay shows something that changes without new frames.
     fn overlay_ticks(&self) -> bool {
-        self.in_force.show_stats
+        self.offline()
+            || self.in_force.show_stats
             || self.menu_open
             || !self.notices.is_empty()
             || (self.in_force.warnings != "off" && !self.diagnostics.warnings().is_empty())
@@ -1100,14 +1780,14 @@ impl Viewer {
 
     /// Look for problems that explain a slow stream, once a second.
     /// Ask the host for the resolution the settings want, which for "this
-    /// computer's" follows the screen the window is on.
+    /// computer's" follows the screen the window is on (and its scale).
     fn update_resolution(&mut self) {
-        let screen = self
-            .window()
-            .and_then(|w| w.current_monitor())
-            .map(|m| (m.size().width, m.size().height));
-        let wanted = self.in_force.resolution.size(screen);
-        if matches!(self.in_force.resolution, Resolution::Client(_)) && screen.is_none() {
+        let screen = self.screen();
+        let resolution = self
+            .config
+            .resolution(&self.options.target, screen.as_ref().map(|s| s.id.as_str()));
+        let wanted = resolution.size(screen.as_ref().map(|s| s.size));
+        if matches!(resolution, Resolution::Client(_)) && screen.is_none() {
             return;
         }
         if wanted != self.sent_resolution {
@@ -1233,6 +1913,13 @@ impl Viewer {
         if old == new {
             return;
         }
+        if old.input_only != new.input_only && self.exit.is_none() {
+            // The host sets up capture (or not) when a session starts.
+            let options = self.next_options();
+            self.session.close();
+            self.exit = Some(ViewerExit::Reconnect(Box::new(options)));
+            return;
+        }
         let s = &self.session;
         if old.codec != new.codec
             || old.full_chroma != new.full_chroma
@@ -1252,6 +1939,7 @@ impl Viewer {
             });
         }
         if old.decoding != new.decoding {
+            self.options.hardware_decode = new.decoding != "software";
             s.hardware_decode.store(
                 new.decoding != "software",
                 std::sync::atomic::Ordering::Relaxed,
@@ -1264,11 +1952,16 @@ impl Viewer {
                 kbps: new.bitrate_kbps,
             });
         }
-        if old.smoothing != new.smoothing {
-            s.frames
-                .0
-                .lock()
-                .set_smoothing(crate::playout::Smoothing::parse(&new.smoothing));
+        if old.playout() != new.playout() {
+            s.frames.0.lock().set_smoothing(new.playout());
+        }
+        if old.low_latency != new.low_latency {
+            s.send(ClientMsg::SetLowLatency {
+                enabled: new.low_latency,
+            });
+            if let Some(gfx) = &mut self.gfx {
+                gfx.renderer.set_low_latency(new.low_latency);
+            }
         }
         if old.auto_bitrate != new.auto_bitrate {
             s.send(ClientMsg::SetAutoBitrate {
@@ -1312,13 +2005,24 @@ impl Viewer {
                 enabled: new.mute_host,
             });
         }
+        if old.mirror_display != new.mirror_display {
+            s.send(ClientMsg::SetMirror {
+                enabled: new.mirror_display,
+            });
+        }
         if (old.audio, &old.playback_device) != (new.audio, &new.playback_device)
             && let Err(e) = s.set_speaker(new.audio.then(|| new.playback_device.clone()))
         {
             self.notices
                 .push((format!("No sound output: {e:#}"), Instant::now()));
         }
+        // Android asks the user first (see `Input::Microphone`).
+        #[cfg(target_os = "android")]
+        let may_listen = !new.microphone || crate::android::microphone_allowed();
+        #[cfg(not(target_os = "android"))]
+        let may_listen = true;
         if (old.microphone, &old.microphone_device) != (new.microphone, &new.microphone_device)
+            && may_listen
             && let Err(e) = s.set_microphone(new.microphone, new.microphone_device.clone())
         {
             self.notices
@@ -1334,6 +2038,12 @@ impl Viewer {
             #[cfg(target_os = "android")]
             crate::android::set_immersive(new.fullscreen);
         }
+        if old.touch != new.touch {
+            let scheme = crate::touch::Scheme::parse(&new.touch);
+            let actions = self.gestures.set_scheme(scheme);
+            self.apply_touch(actions);
+            self.touch_pointer = None;
+        }
         if old.mouse != new.mouse {
             self.update_cursor();
         }
@@ -1342,6 +2052,7 @@ impl Viewer {
     }
 
     fn draw(&mut self) {
+        let mut shown = false;
         if let Some(ready) = self.session.frames.take(Instant::now()) {
             // Drops the one kept before.
             self.next_picture = Some(ready.picture);
@@ -1364,9 +2075,16 @@ impl Viewer {
                 self.shown_jitter_ms += (d - self.shown_jitter_ms) / 16.0;
             }
             self.last_shown = Some((now, ready.header.capture_us));
-            self.first_frame.get_or_insert(now);
+            if self.first_frame.is_none() {
+                self.first_frame = Some(now);
+            }
+            self.timeline.mark_at("received", ready.received);
+            self.timeline.mark_at("decoded", ready.decoded);
+            shown = true;
+            if self.reconnect.as_ref().is_some_and(|r| r.is_restored()) {
+                self.finish_reconnecting();
+            }
             self.frames_presented += 1;
-            let _ = ready.decoded;
         }
         if self.occluded {
             return;
@@ -1411,9 +2129,14 @@ impl Viewer {
             host: &self.options.target,
             live: &live,
         };
+        let layout = touch_layout(&ctx);
         let output = ctx.run_pass(raw_input, |ctx| {
             actions = overlay(ctx, &state, &mut settings);
         });
+        // egui places what grew or shrank with its size of the last pass.
+        if touch_layout(&ctx) != layout {
+            self.request_redraw();
+        }
         if self.menu_open {
             self.menu_placed = true;
         }
@@ -1427,6 +2150,9 @@ impl Viewer {
         if let Err(e) = gfx.renderer.render(viewport, &ctx, output) {
             tracing::error!("render failed: {e:#}");
         }
+        if shown {
+            self.timeline.finish();
+        }
         for action in actions {
             self.apply(action);
         }
@@ -1436,6 +2162,7 @@ impl Viewer {
     fn poll_clipboard(&mut self) {
         if !self.focused
             || self.closed.is_some()
+            || self.offline()
             || self.clipboard_polled.elapsed() < Duration::from_millis(500)
         {
             return;
@@ -1469,7 +2196,15 @@ impl Viewer {
                 #[cfg(target_os = "android")]
                 crate::android::show_keyboard(!crate::android::keyboard_shown());
             }
-            Action::KeyTap(usage) => self.tap_key(usage),
+            Action::KeyTap(keys) => self.tap_keys(&keys),
+            Action::ShowKeyRow(on) => {
+                self.edit(|h| h.key_row_always = Some(on));
+                self.save();
+            }
+            Action::ShowMouseButtons(on) => {
+                self.edit(|h| h.touch_buttons = Some(on));
+                self.save();
+            }
             Action::ToggleSticky(i) => {
                 self.sticky[i] = !self.sticky[i];
                 self.request_redraw();
@@ -1477,6 +2212,10 @@ impl Viewer {
             Action::ResetZoom => {
                 self.view = Default::default();
                 self.request_redraw();
+            }
+            Action::SetTouch(key) => {
+                self.edit(|h| h.touch = Some(key.into()));
+                self.save();
             }
             Action::DismissWarning(issue) => self.diagnostics.dismiss(issue),
             Action::Run(command) => self.run_command(command),
@@ -1534,6 +2273,7 @@ impl Viewer {
             display,
             virtual_ok: self.virtual_ok,
             monitor_mode: self.monitor_mode(),
+            screen: self.screen().map(|s| s.id),
             modes: self
                 .displays
                 .iter()
@@ -1565,11 +2305,40 @@ enum Action {
     Disconnect,
     /// Touch screens: show or hide the soft keyboard.
     ToggleKeyboard,
-    /// Press and release a key (with the latched modifiers).
-    KeyTap(u16),
+    /// Press and release keys (with the latched modifiers).
+    KeyTap(Vec<u16>),
+    /// Show the key row without the soft keyboard too.
+    ShowKeyRow(bool),
+    /// Touchpad scheme: mouse buttons on the screen.
+    ShowMouseButtons(bool),
     /// Latch a modifier (index into `STICKY`) for the next key.
     ToggleSticky(usize),
     ResetZoom,
+    /// What touches do (a key of `TOUCH_SCHEMES`).
+    SetTouch(&'static str),
+}
+
+/// How long after we moved the pointer the host's idea of where it is may
+/// still be behind.
+/// A host that shows its screen as it is first switches to the size asked
+/// for within this long.
+const SWITCH_WITHIN: Duration = Duration::from_secs(5);
+
+const POINTER_SETTLES: Duration = Duration::from_millis(500);
+
+/// The modifier keys in `down` that are up according to `state`.
+fn lost_modifiers(down: &HashSet<u16>, state: ModifiersState) -> Vec<u16> {
+    use oriel_proto::keys::*;
+    down.iter()
+        .copied()
+        .filter(|&usage| match usage {
+            CONTROL_LEFT | CONTROL_RIGHT => !state.control_key(),
+            SHIFT_LEFT | SHIFT_RIGHT => !state.shift_key(),
+            ALT_LEFT | ALT_RIGHT => !state.alt_key(),
+            META_LEFT | META_RIGHT => !state.super_key(),
+            _ => false,
+        })
+        .collect()
 }
 
 /// Modifiers the touch key row latches: label and HID usage.
@@ -1579,6 +2348,32 @@ const STICKY: [(&str, u16); 4] = [
     ("Shift", 0xE1),
     ("Win", 0xE3),
 ];
+
+/// The mouse buttons shown on the screen: label, button, share of the width.
+const SCREEN_BUTTONS: [(&str, MouseButton, f32); 3] = [
+    ("Left", MouseButton::Left, 0.4),
+    ("Middle", MouseButton::Middle, 0.2),
+    ("Right", MouseButton::Right, 0.4),
+];
+
+/// Where the touch controls were last drawn, in points.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct TouchLayout {
+    /// The mouse buttons, as in `SCREEN_BUTTONS`.
+    buttons: Option<[egui::Rect; 3]>,
+    /// Height of what the controls that stay cover, from the bottom of the
+    /// window (so with the soft keyboard under them).
+    reserved: f32,
+}
+
+fn touch_layout_id() -> egui::Id {
+    egui::Id::unique("touch-layout")
+}
+
+fn touch_layout(ctx: &egui::Context) -> TouchLayout {
+    ctx.data(|d| d.get_temp(touch_layout_id()))
+        .unwrap_or_default()
+}
 
 /// Everything the overlay draws, copied out so the UI closure does not
 /// borrow the viewer.
@@ -1599,14 +2394,27 @@ struct OverlayState {
     /// One line each, sized to fit.
     short_warnings: bool,
     closed: Option<String>,
+    reconnecting: Option<Reconnecting>,
     remote_cursor: Option<(egui::TextureId, egui::Vec2, egui::Pos2)>,
+    /// A mark for the touchpad's pointer where the host shows none (phones).
+    pointer_mark: Option<egui::Pos2>,
+    /// What touches do (a key of `TOUCH_SCHEMES`).
+    touch_scheme: String,
     menu_button: String,
     menu_button_pos: Option<[f32; 2]>,
     menu_button_scale: f32,
     /// A touch screen (Android): touch controls and no shortcuts.
     touch: bool,
+    /// No picture (see `Effective::input_only`), and whether input goes to
+    /// the host now.
+    input_only: Option<bool>,
     keyboard: bool,
     sticky: [bool; 4],
+    key_row: Vec<(String, crate::keymap::RowKey)>,
+    key_row_always: bool,
+    /// The mouse buttons on the screen, and which are held.
+    touch_buttons: bool,
+    held_buttons: [bool; 3],
     zoomed: bool,
     /// Place the menu this frame: where it was dragged, else centered.
     place_menu: Option<Option<[f32; 2]>>,
@@ -1615,12 +2423,19 @@ struct OverlayState {
     menu_center: Option<egui::Pos2>,
 }
 
+struct Reconnecting {
+    offline_for: Duration,
+    /// The connection is gone, rather than only silent.
+    lost: bool,
+    error: Option<String>,
+}
+
 impl From<&Viewer> for OverlayState {
     fn from(v: &Viewer) -> Self {
         let summary = v.session.stats.lock().summary();
         let s = v.session.stats.lock();
         let stats_line = format!(
-            "{} {}×{} · {:.0} fps · {:.1} Mbit/s{} · encode {:.1} ms · decode {:.1} ms · capture→draw {:.1} ms · RTT {:.1} ms · jitter {:.1} ms{} · shown ±{:.1} ms\n{} · {}",
+            "{} {}×{} · {:.0} fps · {:.1} Mbit/s{} · encode {:.1} ms · decode {:.1} ms · capture→draw {:.1} ms · RTT {:.1} ms · jitter {:.1} ms{} · shown ±{:.1} ms\n{} · {}{}",
             s.codec,
             s.resolution.0,
             s.resolution.1,
@@ -1643,6 +2458,11 @@ impl From<&Viewer> for OverlayState {
             v.gfx
                 .as_ref()
                 .map_or("", |g| g.renderer.adapter_info.as_str()),
+            if s.repaired > 0 {
+                format!(" · {} frames repaired", s.repaired)
+            } else {
+                String::new()
+            },
         );
         drop(s);
         // Draw the host's cursor ourselves when the local pointer is not
@@ -1665,9 +2485,10 @@ impl From<&Viewer> for OverlayState {
                 } else {
                     sx
                 };
+                let (x, y) = v.touchpad_pointer().unwrap_or((c.x as f32, c.y as f32));
                 let pos = egui::pos2(
-                    (vp.x + c.x as f32 * sx - shape.hotspot_x as f32 * cs) / ppp,
-                    (vp.y + c.y as f32 * sx - shape.hotspot_y as f32 * cs) / ppp,
+                    (vp.x + x * sx - shape.hotspot_x as f32 * cs) / ppp,
+                    (vp.y + y * sx - shape.hotspot_y as f32 * cs) / ppp,
                 );
                 Some((
                     tex.id(),
@@ -1676,6 +2497,25 @@ impl From<&Viewer> for OverlayState {
                 ))
             })
             .flatten();
+        let pointer_mark = v
+            .touchpad_pointer()
+            .filter(|_| {
+                remote_cursor.is_none()
+                    && !v.relative()
+                    && (v
+                        .host_cursor
+                        .is_none_or(|c| !v.egui_cursors.contains_key(&c.shape))
+                        || v.touch_pointer
+                            .is_some_and(|(_, at)| at.elapsed() < POINTER_SETTLES))
+            })
+            .and_then(|(x, y)| {
+                let (vp, surface) = (v.viewport()?, v.surface.as_ref()?);
+                let ppp = v.egui_ctx.pixels_per_point();
+                Some(egui::pos2(
+                    (vp.x + x * vp.w / surface.width as f32) / ppp,
+                    (vp.y + y * vp.h / surface.height as f32) / ppp,
+                ))
+            });
         OverlayState {
             host_name: v.host_name.clone(),
             shortcut: v.shortcuts.menu().to_string(),
@@ -1708,16 +2548,37 @@ impl From<&Viewer> for OverlayState {
             },
             short_warnings: v.in_force.warnings == "short",
             closed: v.closed.clone(),
+            reconnecting: match (&v.reconnect, v.stalled) {
+                (Some(r), _) => Some(Reconnecting {
+                    offline_for: r.since.elapsed(),
+                    lost: true,
+                    error: r.error().map(str::to_string),
+                }),
+                (None, Some(since)) => Some(Reconnecting {
+                    offline_for: since.elapsed(),
+                    lost: false,
+                    error: None,
+                }),
+                (None, None) => None,
+            },
             remote_cursor,
+            pointer_mark,
+            touch_scheme: v.in_force.touch.clone(),
             menu_button: v.in_force.menu_button.clone(),
             menu_button_pos: v.config.menu_button_pos,
             menu_button_scale: v.config.menu_button_scale.clamp(0.5, 2.5),
             touch: cfg!(target_os = "android"),
+            input_only: v.in_force.input_only.then(|| v.captured()),
             #[cfg(target_os = "android")]
             keyboard: crate::android::keyboard_shown(),
             #[cfg(not(target_os = "android"))]
             keyboard: false,
             sticky: v.sticky,
+            key_row: crate::keymap::key_row(&v.in_force.key_row),
+            key_row_always: v.in_force.key_row_always,
+            touch_buttons: v.in_force.touch_buttons,
+            held_buttons: SCREEN_BUTTONS
+                .map(|(_, button, _)| v.button_touches.values().any(|b| *b == button)),
             zoomed: v.view.zoomed(),
             place_menu: (!v.menu_placed).then_some(v.menu_pos),
             menu_generation: v.menu_generation,
@@ -1732,6 +2593,86 @@ impl From<&Viewer> for OverlayState {
     }
 }
 
+/// Over the last picture, dimmed, while the connection is made again.
+fn reconnecting_card(
+    ctx: &egui::Context,
+    s: &OverlayState,
+    r: &Reconnecting,
+    actions: &mut Vec<Action>,
+) {
+    use crate::theme;
+    let fade = (r.offline_for.as_secs_f32() / 0.3).min(1.0);
+    let [red, green, blue, _] = theme::BG.to_array();
+    ctx.layer_painter(egui::LayerId::background()).rect_filled(
+        ctx.viewport_rect(),
+        0.0,
+        egui::Color32::from_rgba_unmultiplied(red, green, blue, (fade * 160.0) as u8),
+    );
+    egui::Window::new("Reconnecting")
+        .title_bar(false)
+        .frame(theme::dialog_frame())
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 80.0).clamp(200.0, 320.0));
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Spinner::new().size(32.0).color(theme::AMBER));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Reconnecting…").heading().strong());
+                theme::note(
+                    ui,
+                    &if r.lost {
+                        format!("The connection to {} was lost.", s.host_name)
+                    } else {
+                        format!("{} does not answer.", s.host_name)
+                    },
+                );
+                if let Some(error) = &r.error {
+                    theme::note(ui, error);
+                }
+                ui.add_space(8.0);
+                if ui.button("Cancel").clicked() {
+                    actions.push(Action::Disconnect);
+                }
+            });
+        });
+}
+
+/// What an input-only session shows instead of the picture.
+fn input_only_card(ctx: &egui::Context, s: &OverlayState, captured: bool) {
+    use crate::theme;
+    egui::Window::new("Input only")
+        .title_bar(false)
+        .frame(theme::dialog_frame())
+        .collapsible(false)
+        .resizable(false)
+        .interactable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 80.0).clamp(200.0, 360.0));
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new("Input only").heading().strong());
+                ui.add_space(6.0);
+                let text = if s.touch {
+                    format!(
+                        "Touches and typing control {}. No picture or sound is sent.",
+                        s.host_name
+                    )
+                } else if captured {
+                    format!(
+                        "Your keyboard, mouse and controllers control {}. \
+                         Press {} to get them back.",
+                        s.host_name, s.shortcut
+                    )
+                } else {
+                    format!("Click here to control {}.", s.host_name)
+                };
+                ui.add(egui::Label::new(text).wrap());
+            });
+        });
+}
+
 /// The settings the menu edits: this host's, in `config`.
 struct MenuSettings<'a> {
     config: &'a mut ClientConfig,
@@ -1744,6 +2685,25 @@ fn overlay(ctx: &egui::Context, s: &OverlayState, settings: &mut MenuSettings) -
     use crate::theme::{self, MUTED};
     let mut actions = Vec::new();
 
+    if s.closed.is_none()
+        && let Some(r) = &s.reconnecting
+    {
+        reconnecting_card(ctx, s, r, &mut actions);
+        return actions;
+    }
+
+    if let Some(pos) = s.pointer_mark {
+        let p = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::unique("pointer-mark"),
+        ));
+        p.circle(
+            pos,
+            7.0,
+            egui::Color32::from_white_alpha(90),
+            egui::Stroke::new(1.5, egui::Color32::from_black_alpha(180)),
+        );
+    }
     if let Some((tex, size, pos)) = s.remote_cursor {
         ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
@@ -1864,13 +2824,24 @@ fn overlay(ctx: &egui::Context, s: &OverlayState, settings: &mut MenuSettings) -
         return actions;
     }
 
+    if let Some(captured) = s.input_only
+        && !s.menu_open
+    {
+        input_only_card(ctx, s, captured);
+    }
+
     // The always-available way in and out: a button with the shortcut
     // that can be dragged anywhere (or hidden, leaving the shortcut).
     if s.menu_button != "hidden" {
         menu_button(ctx, s, &mut actions);
     }
-    if s.touch && s.closed.is_none() {
-        touch_controls(ctx, s, &mut actions);
+    if s.touch {
+        let layout = if s.closed.is_none() {
+            touch_controls(ctx, s, &mut actions)
+        } else {
+            TouchLayout::default()
+        };
+        ctx.data_mut(|d| d.insert_temp(touch_layout_id(), layout));
     }
     if !s.menu_open {
         return actions;
@@ -1944,7 +2915,8 @@ fn overlay(ctx: &egui::Context, s: &OverlayState, settings: &mut MenuSettings) -
                 crate::settings_ui::LiveAction::SelectDisplay(id) => {
                     actions.push(Action::SelectDisplay(id))
                 }
-                crate::settings_ui::LiveAction::Hub(_) => {}
+                crate::settings_ui::LiveAction::Hub(_)
+                | crate::settings_ui::LiveAction::Update(_) => {}
             }
         }
         if outcome.changed {
@@ -2060,7 +3032,14 @@ fn menu_button(ctx: &egui::Context, s: &OverlayState, actions: &mut Vec<Action>)
             } else {
                 popup
             };
-            popup.show(|ui| quick_menu(ui, s, actions));
+            popup.show(|ui| {
+                // A phone on its side is not high enough for all of it.
+                let height = (screen.height() - 60.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .min_scrolled_height(height)
+                    .show(ui, |ui| quick_menu(ui, s, actions));
+            });
         }
     });
 }
@@ -2084,9 +3063,29 @@ fn quick_menu(ui: &mut egui::Ui, s: &OverlayState, actions: &mut Vec<Action>) {
             actions.push(Action::ToggleKeyboard);
             ui.close();
         }
+        if item(ui, "Key row", None, Mark::Check(s.key_row_always)) {
+            actions.push(Action::ShowKeyRow(!s.key_row_always));
+            ui.close();
+        }
+        if s.touch_scheme == "touchpad"
+            && item(ui, "Mouse buttons", None, Mark::Check(s.touch_buttons))
+        {
+            actions.push(Action::ShowMouseButtons(!s.touch_buttons));
+            ui.close();
+        }
         if s.zoomed && item(ui, "Reset zoom", None, Mark::None) {
             actions.push(Action::ResetZoom);
             ui.close();
+        }
+        // Without a picture it is always a touchpad.
+        if s.input_only.is_none() {
+            ui.separator();
+            for (key, label) in crate::config::TOUCH_SCHEMES {
+                if item(ui, label, None, Mark::Radio(s.touch_scheme == key)) {
+                    actions.push(Action::SetTouch(key));
+                    ui.close();
+                }
+            }
         }
         ui.separator();
     }
@@ -2187,17 +3186,25 @@ impl ApplicationHandler<UiEvent> for Viewer {
         if self.gfx.is_some() {
             return;
         }
-        let attrs = crate::app_window(Window::default_attributes())
-            .with_title(format!("{} — oriel", self.host_name))
-            .with_window_icon(crate::launcher::icon())
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
-        let window = match event_loop.create_window(attrs) {
-            Ok(w) => Arc::new(w),
-            Err(e) => {
-                tracing::error!("cannot create window: {e}");
-                event_loop.exit();
-                return;
+        let (window, renderer) = match self.prepared.take() {
+            Some(Prepared {
+                window,
+                mut renderer,
+            }) => {
+                window.set_title(&window_title(&self.host_name));
+                // Its events went to the start window until now.
+                let size = window.inner_size();
+                renderer.resize(size.width, size.height);
+                (window, Some(renderer))
             }
+            None => match event_loop.create_window(window_attributes(&self.host_name)) {
+                Ok(w) => (Arc::new(w), None),
+                Err(e) => {
+                    tracing::error!("cannot create window: {e}");
+                    event_loop.exit();
+                    return;
+                }
+            },
         };
         if self.in_force.fullscreen {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -2205,7 +3212,11 @@ impl ApplicationHandler<UiEvent> for Viewer {
         // Android: "full screen" hides the status and navigation bars.
         #[cfg(target_os = "android")]
         crate::android::set_immersive(self.in_force.fullscreen);
-        let renderer = match Renderer::new(window.clone()) {
+        window.set_visible(true);
+        let renderer = match renderer.map_or_else(
+            || Renderer::new(window.clone(), self.in_force.low_latency),
+            Ok,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("cannot initialise rendering: {e:#}");
@@ -2232,8 +3243,6 @@ impl ApplicationHandler<UiEvent> for Viewer {
         let display = window.display_handle().ok().map(|h| h.as_raw());
         // SAFETY: the display outlives the clipboard (both dropped in `exiting`).
         let clipboard = unsafe { egui_winit::clipboard::Clipboard::new(display) };
-        // The decoder thread uses it only while hardware decoding is on
-        // (PyroWave decodes on the GPU either way).
         #[cfg(zero_copy)]
         {
             *self.session.interop.lock() = renderer.interop.clone();
@@ -2252,8 +3261,8 @@ impl ApplicationHandler<UiEvent> for Viewer {
             let window = &self.gfx.as_ref().unwrap().window;
             if let Ok(handle) = window.window_handle()
                 && let RawWindowHandle::Win32(h) = handle.as_raw()
-                && let Some(sink) = self.sink.clone()
             {
+                let sink = self.context.sink.clone();
                 self.key_hook = crate::winkeys::KeyboardHook::install(
                     windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _),
                     move || sink(UiEvent::HookKeys),
@@ -2284,8 +3293,12 @@ impl ApplicationHandler<UiEvent> for Viewer {
         // egui-winit asks for a repaint on nearly every event (including
         // redraws themselves). Video frames drive redraws; the overlay only
         // needs extra ones while the menu is open or the pointer is on it.
-        let overlay_active =
-            self.menu_open || self.quick_menu_open || self.pointer_over_ui || self.closed.is_some();
+        let overlay_active = self.menu_open
+            || self.quick_menu_open
+            || self.pointer_over_ui
+            || self.closed.is_some()
+            || self.reconnect.is_some()
+            || self.stalled.is_some();
         let pointer_only = matches!(event, WindowEvent::CursorMoved { .. });
         if response.repaint
             && !matches!(event, WindowEvent::RedrawRequested)
@@ -2312,7 +3325,14 @@ impl ApplicationHandler<UiEvent> for Viewer {
                 }
             }
             WindowEvent::Focused(focused) => self.set_focused(focused),
-            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+                // Elsewhere the state follows the keyboard layout, not the
+                // keys: AltGr is no Alt, and Ctrl may be remapped.
+                if cfg!(target_os = "macos") {
+                    self.release_lost_modifiers();
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => self.handle_key(&event),
             WindowEvent::CursorMoved { position, .. } => self.handle_pointer_moved(position),
             WindowEvent::Touch(t) => self.handle_touch(t),
@@ -2345,15 +3365,7 @@ impl ApplicationHandler<UiEvent> for Viewer {
         {
             self.motion.0 += delta.0;
             self.motion.1 += delta.1;
-            let (dx, dy) = (self.motion.0.trunc(), self.motion.1.trunc());
-            self.motion.0 -= dx;
-            self.motion.1 -= dy;
-            if dx != 0.0 || dy != 0.0 {
-                self.session.input(InputEvent::MouseMotion {
-                    dx: dx as i32,
-                    dy: dy as i32,
-                });
-            }
+            self.send_motion();
         }
     }
 
@@ -2363,7 +3375,11 @@ impl ApplicationHandler<UiEvent> for Viewer {
             UiEvent::FrameReady => {
                 self.frame_pending
                     .store(false, std::sync::atomic::Ordering::Release);
-                if self
+                if self.in_force.low_latency && self.gfx.is_some() && !self.occluded {
+                    // Already on the UI thread. Submit now instead of waiting
+                    // for the window system to schedule a redraw.
+                    self.draw();
+                } else if self
                     .session
                     .frames
                     .next_due()
@@ -2377,6 +3393,8 @@ impl ApplicationHandler<UiEvent> for Viewer {
                 self.handle_platform();
                 self.request_redraw();
             }
+            #[cfg(target_os = "android")]
+            UiEvent::Input(input) => self.handle_input(event_loop, input),
             UiEvent::Back => self.back(),
             UiEvent::HookKeys => {
                 #[cfg(windows)]
@@ -2394,12 +3412,19 @@ impl ApplicationHandler<UiEvent> for Viewer {
                 }
             }
             UiEvent::Closed { reason, retry } => {
+                // The lost session's decoder may have a last word.
+                if self.reconnect.as_ref().is_some_and(|r| !r.is_restored()) {
+                    return;
+                }
                 tracing::info!("session closed: {reason}");
                 self.release_all();
+                if retry && self.exit.is_none() {
+                    self.start_reconnecting();
+                    return;
+                }
                 if self.exit.is_none() {
-                    // Hand back to the launcher, which reconnects or shows
-                    // the reason.
-                    self.exit = Some(ViewerExit::Lost { reason, retry });
+                    // Hand back to the launcher, which shows the reason.
+                    self.exit = Some(ViewerExit::Lost { reason });
                 }
                 event_loop.exit();
             }
@@ -2411,6 +3436,8 @@ impl ApplicationHandler<UiEvent> for Viewer {
             event_loop.exit();
             return;
         }
+        self.check_link();
+        self.poll_reconnect();
         self.rescale_cursors(event_loop);
         // Cursor images for drawing the remote cursor ourselves.
         for (id, shape) in &self.shapes {
@@ -2456,7 +3483,9 @@ impl ApplicationHandler<UiEvent> for Viewer {
                 self.shortcuts_inhibited = active;
             }
         }
-        self.diagnose();
+        if self.reconnect.is_none() {
+            self.diagnose();
+        }
         // Wake for the clipboard while focused; redraw only for overlays.
         // Diagnostics need a look once a second either way.
         let periodic = self.overlay_ticks() || (self.focused && self.closed.is_none());
@@ -2467,6 +3496,19 @@ impl ApplicationHandler<UiEvent> for Viewer {
         } else {
             None
         };
+        if self.offline() {
+            // The spinner turns while someone can see it.
+            let spin = (self.gfx.is_some() && !self.occluded)
+                .then(|| Instant::now() + Duration::from_millis(33));
+            wake = [
+                spin,
+                self.reconnect.as_ref().and_then(|r| r.deadline()),
+                wake,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+        }
         // The next buffered frame.
         if let Some(due) = self.session.frames.next_due() {
             wake = Some(wake.map_or(due, |w| w.min(due)));
@@ -2493,7 +3535,11 @@ impl ApplicationHandler<UiEvent> for Viewer {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "android")]
-        crate::android::set_immersive(false);
+        {
+            crate::android::set_immersive(false);
+            crate::android::capture_pointer(false);
+            crate::android::set_pointer(crate::android::Pointer::System);
+        }
         #[cfg(windows)]
         {
             self.key_hook = None;
@@ -2545,6 +3591,13 @@ impl ApplicationHandler<UiEvent> for Viewer {
     }
 }
 
+/// Unaccelerated mouse movement, sent to `session`.
+#[cfg(target_os = "macos")]
+fn raw_mouse(session: &Session) -> crate::rawmouse::RawMouse {
+    let s = session.clone();
+    crate::rawmouse::RawMouse::new(move |dx, dy| s.input(InputEvent::MouseMotion { dx, dy }))
+}
+
 /// The key that types `c` on a US layout (letters, digits, space).
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn ascii_usage(c: char) -> Option<u16> {
@@ -2557,9 +3610,9 @@ fn ascii_usage(c: char) -> Option<u16> {
     }
 }
 
-/// Touch screens: a keyboard button, and while the keyboard is up, the
-/// keys phones lack (Esc, Tab, modifiers that latch, arrows).
-fn touch_controls(ctx: &egui::Context, s: &OverlayState, actions: &mut Vec<Action>) {
+/// Touch screens: a keyboard button, the keys phones lack (while the
+/// keyboard is up, or always), and mouse buttons.
+fn touch_controls(ctx: &egui::Context, s: &OverlayState, actions: &mut Vec<Action>) -> TouchLayout {
     let fill = egui::Color32::from_rgba_unmultiplied(34, 39, 56, 210);
     egui::Area::new(egui::Id::unique("keyboard-button"))
         .order(egui::Order::Foreground)
@@ -2600,64 +3653,125 @@ fn touch_controls(ctx: &egui::Context, s: &OverlayState, actions: &mut Vec<Actio
                 actions.push(Action::ToggleKeyboard);
             }
         });
-    if !s.keyboard {
-        return;
+    let mut layout = TouchLayout::default();
+    if s.menu_open {
+        // They would cover the menu. The picture stays where it is.
+        layout.reserved = touch_layout(ctx).reserved;
+        return layout;
     }
-    egui::Area::new(egui::Id::unique("key-row"))
+    let screen = ctx.content_rect();
+    let key_row = (s.keyboard || s.key_row_always) && !s.key_row.is_empty();
+    let buttons = s.touch_buttons && s.touch_scheme == "touchpad";
+    if !key_row && !buttons {
+        return layout;
+    }
+    // Between the keyboard and menu buttons if there is room, else above.
+    let beside = buttons && screen.width() >= 560.0;
+    let above_buttons = 46.0 * s.menu_button_scale;
+    let shown = egui::Area::new(egui::Id::unique("touch-controls"))
         .order(egui::Order::Foreground)
         .anchor(
             egui::Align2::CENTER_BOTTOM,
-            egui::vec2(0.0, -46.0 * s.menu_button_scale),
+            egui::vec2(0.0, if beside { -8.0 } else { -above_buttons }),
         )
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                // Arrows on a second row on a narrow (portrait) phone.
-                let narrow = ctx.content_rect().width() < 520.0;
-                ui.horizontal_wrapped(|ui| {
-                    ui.set_max_width(if narrow { 300.0 } else { 600.0 });
-                    let key = |ui: &mut egui::Ui, label: &str, on: bool| {
-                        ui.add(
-                            egui::Button::new(egui::RichText::new(label).size(13.0))
-                                .selected(on)
-                                .min_size(egui::vec2(30.0, 30.0)),
-                        )
-                        .clicked()
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 6.0);
+            ui.vertical_centered(|ui| {
+                if key_row {
+                    egui::Frame::popup(ui.style())
+                        .fill(fill)
+                        .show(ui, |ui| key_row_ui(ui, s, screen.width(), actions));
+                }
+                if buttons {
+                    let width = if beside {
+                        (screen.width() - 240.0 * s.menu_button_scale).clamp(240.0, 420.0)
+                    } else {
+                        (screen.width() - 16.0).min(420.0)
                     };
-                    if key(ui, "Esc", false) {
-                        actions.push(Action::KeyTap(0x29));
-                    }
-                    if key(ui, "Tab", false) {
-                        actions.push(Action::KeyTap(0x2B));
-                    }
-                    for (i, (label, _)) in STICKY.iter().enumerate() {
-                        if key(ui, label, s.sticky[i]) {
-                            actions.push(Action::ToggleSticky(i));
-                        }
-                    }
-                    // Arrows, painted (the font has none): left, up, down, right.
-                    for (usage, dir) in [(0x50u16, 0), (0x52, 1), (0x51, 2), (0x4F, 3)] {
-                        let r = ui.add(egui::Button::new("").min_size(egui::vec2(30.0, 30.0)));
-                        let c = r.rect.center();
-                        let (a, b, t) = match dir {
-                            0 => ((4.0, -5.0), (4.0, 5.0), (-4.0, 0.0)),
-                            1 => ((-5.0, 4.0), (5.0, 4.0), (0.0, -4.0)),
-                            2 => ((-5.0, -4.0), (5.0, -4.0), (0.0, 4.0)),
-                            _ => ((-4.0, -5.0), (-4.0, 5.0), (4.0, 0.0)),
-                        };
-                        let at = |(x, y): (f32, f32)| c + egui::vec2(x, y);
-                        ui.painter().add(egui::Shape::convex_polygon(
-                            vec![at(a), at(b), at(t)],
-                            egui::Color32::WHITE,
-                            egui::Stroke::NONE,
-                        ));
-                        if r.clicked() {
-                            actions.push(Action::KeyTap(usage));
-                        }
-                    }
-                });
+                    layout.buttons = Some(mouse_buttons_ui(ui, s, fill, width));
+                }
             });
         });
+    if buttons || s.key_row_always {
+        layout.reserved = (ctx.viewport_rect().bottom() - shown.response.rect.top()).max(0.0);
+    }
+    layout
+}
+
+fn key_row_ui(ui: &mut egui::Ui, s: &OverlayState, width: f32, actions: &mut Vec<Action>) {
+    use crate::keymap::RowKey;
+    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.set_max_width((width - 40.0).clamp(200.0, 640.0));
+        for (label, key) in &s.key_row {
+            let arrow = match label.to_ascii_lowercase().as_str() {
+                "left" => Some([(4.0, -5.0), (4.0, 5.0), (-4.0, 0.0)]),
+                "up" => Some([(-5.0, 4.0), (5.0, 4.0), (0.0, -4.0)]),
+                "down" => Some([(-5.0, -4.0), (5.0, -4.0), (0.0, 4.0)]),
+                "right" => Some([(-4.0, -5.0), (-4.0, 5.0), (4.0, 0.0)]),
+                _ => None,
+            };
+            let text = if arrow.is_some() { "" } else { label };
+            let on = matches!(key, RowKey::Latch(i) if s.sticky[*i]);
+            let response = ui.add(
+                egui::Button::new(egui::RichText::new(text).size(13.0))
+                    .selected(on)
+                    .min_size(egui::vec2(30.0, 30.0)),
+            );
+            // Painted: the font has no arrows.
+            if let Some(points) = arrow {
+                let c = response.rect.center();
+                ui.painter().add(egui::Shape::convex_polygon(
+                    points.map(|(x, y)| c + egui::vec2(x, y)).to_vec(),
+                    egui::Color32::WHITE,
+                    egui::Stroke::NONE,
+                ));
+            }
+            if response.clicked() {
+                actions.push(match key {
+                    RowKey::Latch(i) => Action::ToggleSticky(*i),
+                    RowKey::Chord(keys) => Action::KeyTap(keys.clone()),
+                });
+            }
+        }
+    });
+}
+
+/// Only drawn here: `Viewer::handle_touch` presses them, since egui follows
+/// one finger at a time.
+fn mouse_buttons_ui(
+    ui: &mut egui::Ui,
+    s: &OverlayState,
+    fill: egui::Color32,
+    width: f32,
+) -> [egui::Rect; 3] {
+    let gap = 3.0;
+    let (bar, _) = ui.allocate_exact_size(egui::vec2(width, 44.0), egui::Sense::hover());
+    let mut x = bar.left();
+    std::array::from_fn(|i| {
+        let (label, _, share) = SCREEN_BUTTONS[i];
+        let w = width * share;
+        let rect = egui::Rect::from_min_size(egui::pos2(x, bar.top()), egui::vec2(w, bar.height()));
+        x += w;
+        let held = s.held_buttons[i];
+        ui.painter().rect_filled(
+            rect.shrink2(egui::vec2(gap / 2.0, 0.0)),
+            8.0,
+            if held {
+                ui.visuals().selection.bg_fill
+            } else {
+                fill
+            },
+        );
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(12.0),
+            egui::Color32::from_white_alpha(if held { 255 } else { 170 }),
+        );
+        rect
+    })
 }
 
 /// Android's Back button (winit calls it BrowserBack).
@@ -2699,6 +3813,77 @@ fn offered_codecs(choice: &str) -> (Vec<oriel_proto::Codec>, bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finds_modifiers_released_unseen() {
+        use oriel_proto::keys;
+        use winit::keyboard::ModifiersState;
+        let down = [
+            keys::CONTROL_LEFT,
+            keys::SHIFT_RIGHT,
+            keys::META_LEFT,
+            keys::ENTER,
+        ]
+        .into();
+        let lost = |state| {
+            let mut lost = super::lost_modifiers(&down, state);
+            lost.sort();
+            lost
+        };
+        assert_eq!(
+            lost(ModifiersState::empty()),
+            [keys::CONTROL_LEFT, keys::META_LEFT, keys::SHIFT_RIGHT]
+        );
+        assert_eq!(
+            lost(ModifiersState::CONTROL | ModifiersState::SHIFT),
+            [keys::META_LEFT]
+        );
+        assert!(
+            lost(ModifiersState::CONTROL | ModifiersState::SHIFT | ModifiersState::SUPER)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn this_screen_sizes_the_extra_display_from_the_start() {
+        use super::ViewerOptions;
+        use crate::config::{ClientConfig, Screen};
+        use oriel_proto::VirtualMode;
+        let mut config = ClientConfig::default();
+        let h = config.host_mut("pc");
+        h.virtual_display = Some("1920x1080@120".into());
+        h.resolution = Some("client".into());
+        let screen = Screen::new(Some("DP-1".into()), (1920, 1200));
+        let mut o = ViewerOptions::from_config("pc", config.clone(), None);
+        assert_eq!(o.settings.resolution, None);
+        o.fit_screen(Some(&screen));
+        assert_eq!(o.settings.resolution, Some((1920, 1200)));
+        let mode = VirtualMode {
+            width: 1920,
+            height: 1200,
+            refresh_hz: 120,
+        };
+        assert_eq!(o.settings.virtual_display, Some(mode));
+        // So does the scale chosen on that screen.
+        let mut scaled = config.clone();
+        scaled
+            .host_mut("pc")
+            .set_scale_on(Some(screen.id.as_str()), 0.5);
+        let mut o = ViewerOptions::from_config("pc", scaled, None);
+        o.fit_screen(Some(&screen));
+        assert_eq!(o.settings.resolution, Some((960, 600)));
+        // Not knowing the screen leaves the saved size to the window.
+        let mut o = ViewerOptions::from_config("pc", config.clone(), None);
+        o.fit_screen(None);
+        assert_eq!(o.settings.resolution, None);
+        assert_eq!(o.settings.virtual_display.map(|m| m.height), Some(1080));
+        // A fixed size stays as it is.
+        config.host_mut("pc").resolution = Some("1280x720".into());
+        let mut o = ViewerOptions::from_config("pc", config, None);
+        o.fit_screen(Some(&screen));
+        assert_eq!(o.settings.resolution, Some((1280, 720)));
+        assert_eq!(o.settings.virtual_display.map(|m| m.height), Some(1080));
+    }
+
     /// Clicks on a button with `sense` after `keys` were typed (each
     /// pressed and released in its own pass).
     fn clicks_after(sense: egui::Sense, keys: &[egui::Key]) -> bool {

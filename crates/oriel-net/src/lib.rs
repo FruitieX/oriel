@@ -14,6 +14,7 @@ pub mod framing;
 pub mod hub;
 pub mod identity;
 pub mod pairing;
+pub mod release;
 
 pub use config::{Paths, TrustStore, TrustedPeer};
 pub use endpoint::{client_endpoint, client_endpoint_on, peer_fingerprint, server_endpoint};

@@ -17,8 +17,12 @@ app in more detail.
   hides it. While either is open, keys and shortcuts (Alt+Tab) stay local.
 - The host's display can switch to a resolution for the session: one it
   lists, or this computer's screen scaled 10–100 % (the closest mode the
-  display supports, preferring the same shape). Windows hosts set it again
-  when a monitor that slept comes back in its own mode.
+  display supports, preferring the same shape). The scale is remembered for
+  each screen of this computer, so a laptop's own screen can use 50 % and a
+  docked monitor 100 %; it follows the window between them. Windows hosts
+  set the resolution again when a monitor that slept comes back in its own
+  mode. The picture starts at the display's own size and switches right
+  after; the display changes back a minute after you disconnect.
 - System audio (Opus) from the host output you pick in the menu, played on
   the local output chosen in Settings.
 - Clipboard sync of text and images (images as PNG, up to 24 MB).
@@ -53,10 +57,21 @@ app in more detail.
   original round-trip-based behaviour. NVENC, Quick Sync and x264 change the
   bitrate on the fly; other encoders are reopened (a keyframe), at most
   every 2 s. PyroWave keeps its own fallback to HEVC.
-- Smoothness (Settings → Video): off by default for the lowest latency;
-  Automatic or a fixed 10–100 ms holds frames so that network jitter does
-  not make motion stutter, showing each frame at its capture time plus the
-  buffer. The statistics show the buffer and how evenly frames are shown.
+- **Low latency** (Settings → Video) is for Ethernet and fast, stable
+  Wi-Fi. It bypasses Smoothness, submits the latest frame as soon as it
+  is ready and prefers immediate display where supported. This can cause
+  tearing. An updated host also allows one fewer frame in flight, which
+  can make stutter more visible on uneven links. Automatic bitrate and
+  loss recovery stay available. Switch it off to restore your Smoothness
+  choice, or try it for one connection with `oriel connect HOST --low-latency`.
+- Smoothness (Settings → Video) defaults to Automatic for new settings.
+  It adds 0–25 ms of buffering as jitter changes. Off shows the newest
+  frame immediately. Fixed buffers of 10–100 ms remain available. Saved
+  choices, including Off, are preserved.
+- On lossy links, updated hosts and clients automatically use parity to
+  repair missing video data where possible. Statistics show how many
+  frames were repaired. Bitrate adaptation and repair leave the desktop
+  and video dimensions unchanged.
 - Warnings that explain a slow stream while it lasts: a link that cannot
   carry the bitrate, packet loss, jitter, high latency, sound dropouts, a
   host that stops answering, slow encoding or decoding, and a host on
@@ -72,7 +87,13 @@ touches the app publishes one as a GitHub prerelease
 [release.yml](../.github/workflows/release.yml)), and
 `scripts/package-windows.sh` builds it locally. It is not code-signed, so
 SmartScreen asks to confirm (More info → Run anyway). Running a newer one
-updates an existing install. It installs for every user in
+updates an existing install, and so does the app itself: it asks GitHub for
+a newer build when it starts and once a day (Settings → App → Check for
+updates automatically turns that off; Check for updates asks right away) and
+offers it in the start window and the tray menu. Update now downloads the
+newest installer from GitHub, checks it against its published SHA-256 and
+runs it with the same folder and components (Windows asks for administrator
+rights). The setup program installs for every user in
 Program Files and, by default, the hosting service (shares this computer
 from startup, including the sign-in, lock and UAC screens, with a firewall
 rule for UDP 48600 on private networks, and for the local subnet on
@@ -155,6 +176,7 @@ audio = true
 [hosts.my-desktop] # overrides for one computer
 max_fps = 144
 resolution = "2560x1440"  # or "client" with resolution_scale = 0.5
+                          # (resolution_scales holds those set per screen)
 
 [shortcuts]         # defaults shown; "" disables one
 fullscreen = "Ctrl+Alt+Shift+F"
@@ -170,15 +192,44 @@ The Android app (Android 9 and newer) connects to computers, and can also
 share the phone's own screen. Video decodes in hardware (MediaCodec, asking
 for low-latency decoding); PyroWave is desktop-only.
 
-- Tap: click. Drag: hold the left button. Long press or two-finger tap:
-  right click.
+- What touches do is up to you, in the quick menu (for this computer) or
+  Settings → Input (also for all of them):
+
+  | | Tap and drag | Tap and scroll | Touchpad |
+  | --- | --- | --- | --- |
+  | Tap | click there | click there | click at the pointer |
+  | Drag | hold the left button | scroll | move the pointer |
+  | Drag with the left button | drag | hold, then drag | tap, then drag |
+  | Long press | right click | right click (on lifting) | right click |
+
+- In all of them a two-finger tap right clicks and a three-finger tap
+  middle clicks.
 - Two fingers pinch to zoom and pan the picture (zoom is local; the
   quick menu resets it); while the whole picture fits, they scroll. Three
-  fingers scroll.
+  fingers scroll. On the touchpad two fingers always scroll or zoom, and a
+  zoomed picture follows the pointer, which moves more finely the further
+  you zoom in. "Pointer speed" is in Settings → Input.
+- Scrolling goes on after a flick; a touch stops it (without clicking). The
+  phone vibrates when a long press counts and when a drag starts on the
+  touchpad, if touch feedback is on in Android's settings.
+- "Mouse buttons" (quick menu, for the touchpad) shows a left, a middle and
+  a right button: hold one while another finger moves the pointer.
+- With "input only" (no picture) the whole screen is a touchpad.
 - The keyboard button (bottom left) shows the phone's keyboard; what it
   types goes to the host as text, whatever the host's keyboard layout. A
   row above it adds Esc, Tab, arrows and Ctrl/Alt/Shift/Win, which latch
-  for the next key (Ctrl, then C).
+  for the next key (Ctrl, then C). "Key row" in the quick menu keeps it on
+  the screen without the keyboard, and Settings → Input changes its keys,
+  for all computers or for one: F-keys, or combinations such as Ctrl+C and
+  Alt+Tab.
+- A mouse, touchpad or keyboard connected to the phone works as on a
+  computer, with the host's pointer shape, all mouse buttons, the wheel and
+  oriel's shortcuts. When a game on the host captures the pointer, so does
+  the app. Android keeps some keys for itself, such as Alt+Tab and the
+  Windows key: put those on the key row.
+- Gamepads connected to the phone work as on a computer, with rumble where
+  Android can drive it. The microphone (Settings → Sound) works after
+  Android asks for permission; there is no echo cancellation, so use
+  headphones.
 - Back opens or closes the menu; "Fill the screen" hides the system bars.
-- The clipboard's text syncs both ways. Gamepads and the microphone are
-  not supported on Android yet.
+- The clipboard's text syncs both ways.

@@ -5,11 +5,11 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
+use aws_lc_rs::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde::Deserialize;
 
 #[derive(Clone)]
@@ -76,12 +76,12 @@ impl Fcm {
             .to_string(),
         );
         let input = format!("{header}.{claims}");
-        let mut sig = vec![0u8; self.0.key.public().modulus_len()];
+        let mut sig = vec![0u8; self.0.key.public_modulus_len()];
         self.0
             .key
             .sign(
                 &RSA_PKCS1_SHA256,
-                &ring::rand::SystemRandom::new(),
+                &aws_lc_rs::rand::SystemRandom::new(),
                 input.as_bytes(),
                 &mut sig,
             )

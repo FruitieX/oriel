@@ -8,10 +8,10 @@ use std::{
 };
 
 use anyhow::Result;
-use oriel_net::{ControlStream, read_known, read_msg, write_msg};
+use oriel_net::{ControlStream, read_frame, read_known, write_msg};
 use oriel_proto::{
-    ClientMsg, Datagram, FrameHeader, HostMsg, InputEvent, MAIN_SURFACE, StreamSettings, SurfaceId,
-    SurfaceSource,
+    ClientMsg, Datagram, HostMsg, InputEvent, MAIN_SURFACE, StreamSettings, SurfaceId,
+    SurfaceSource, fec,
 };
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
@@ -32,6 +32,9 @@ pub enum UiEvent {
     /// Android: Back (button or gesture), which arrives as a callback
     /// rather than a key from Android 13 on (see `OrielActivity`).
     Back,
+    /// Android: touches, the mouse, keys (see `crate::android`).
+    #[cfg(target_os = "android")]
+    Input(crate::android::Input),
     /// Background work (the hub account) has news for the launcher.
     Refresh,
     /// Keys were taken by the Windows keyboard hook.
@@ -134,7 +137,8 @@ impl Session {
     }
 
     pub fn audio_stats(&self) -> Option<oriel_audio::PlayerStats> {
-        Some(*self.speaker.lock().player.as_ref()?.0.stats.lock())
+        // Locked for as long as the device takes to open.
+        Some(*self.speaker.try_lock()?.player.as_ref()?.0.stats.lock())
     }
 
     /// Forward gamepads (while the window has focus) or not.
@@ -170,6 +174,10 @@ pub struct SurfaceFrames {
 /// What a session asks for and uses locally.
 pub struct SessionOptions {
     pub settings: StreamSettings,
+    /// `settings` were sent already, when connecting.
+    pub started: bool,
+    /// The renderer's zero-copy decoding, when there is a renderer yet.
+    pub interop: decode::InteropSlot,
     pub hardware_decode: bool,
     /// Local output for the host's sound (`None`: the default device).
     pub playback_device: Option<String>,
@@ -268,27 +276,25 @@ pub fn start(
 ) -> Session {
     let SessionOptions {
         settings,
+        started,
+        interop,
         hardware_decode,
         playback_device,
         gamepads,
         microphone,
         microphone_device,
     } = options;
-    let mut mic = Microphone {
+    let mic = Arc::new(Mutex::new(Microphone {
         conn: conn.clone(),
         device: microphone_device,
         seq: Default::default(),
         capture: None,
-    };
-    if microphone && let Err(e) = mic.set(true) {
-        tracing::warn!("no microphone: {e:#}");
-    }
+    }));
     let _guard = rt.enter();
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ClientMsg>();
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
     let stats = Arc::new(Mutex::new(Stats::default()));
     let frames = decode::FrameSlot::default();
-    let interop = decode::InteropSlot::default();
     let hardware_decode = Arc::new(std::sync::atomic::AtomicBool::new(hardware_decode));
     let decoder = decode::spawn(
         MAIN_SURFACE,
@@ -303,14 +309,29 @@ pub fn start(
     let decoders: Decoders = Arc::new(Mutex::new([(MAIN_SURFACE, decoder)].into()));
 
     let speaker = Arc::new(Mutex::new(Speaker { player: None }));
-    if settings.audio
-        && let Err(e) = speaker.lock().set(Some(playback_device))
-    {
-        tracing::warn!("no audio output: {e:#}");
+    // Opening audio devices can take a while; the picture does not wait.
+    let play = settings.audio.then_some(playback_device);
+    if play.is_some() || microphone {
+        let (speaker, mic) = (speaker.clone(), mic.clone());
+        std::thread::Builder::new()
+            .name("oriel-audio-open".into())
+            .spawn(move || {
+                if let Some(device) = play
+                    && let Err(e) = speaker.lock().set(Some(device))
+                {
+                    tracing::warn!("no audio output: {e:#}");
+                }
+                if microphone && let Err(e) = mic.lock().set(true) {
+                    tracing::warn!("no microphone: {e:#}");
+                }
+            })
+            .expect("spawn audio thread");
     }
 
     let ControlStream { mut send, mut recv } = ctl;
-    let _ = ctl_tx.send(ClientMsg::StartStream(settings));
+    if !started {
+        let _ = ctl_tx.send(ClientMsg::StartStream(settings));
+    }
     tokio::spawn(async move {
         while let Some(msg) = ctl_rx.recv().await {
             if write_msg(&mut send, &msg).await.is_err() {
@@ -410,6 +431,7 @@ pub fn start(
         }
     });
 
+    let recovery = ctl_tx.clone();
     let frame_conn = conn.clone();
     let frame_decoders = decoders.clone();
     let frame_stats = stats.clone();
@@ -437,6 +459,13 @@ pub fn start(
                 let (since, what) = reading.lock().clone();
                 let stats = conn.stats();
                 let path = stats.path;
+                // Once per second, including quiet periods when the host
+                // can compare totals with few packets in flight.
+                if let Ok(bytes) =
+                    oriel_proto::encode(&Datagram::ReceivedDatagrams(stats.udp_rx.datagrams))
+                {
+                    let _ = conn.send_datagram(bytes.into());
+                }
                 // A still screen sends nothing: only a stream that stops
                 // midway is a stall. Waiting for streams is logged at
                 // debug, with the link's state either way.
@@ -486,21 +515,26 @@ pub fn start(
                 at("waiting for a frame stream".into());
                 let mut stream = frame_conn.accept_uni().await?;
                 at(format!("reading the header of stream {}", stream.id()));
-                // A frame from a host with another protocol version may
-                // not decode; drop just that frame.
-                let header = match tokio::time::timeout(
-                    FRAME_STALL,
-                    read_msg::<FrameHeader>(&mut stream),
-                )
-                .await
+                // Keep enough time for retransmission. An obsolete delta
+                // frame must not pin the whole decoder behind it.
+                let budget = (frame_conn.rtt() * 3 + Duration::from_millis(50))
+                    .clamp(Duration::from_millis(120), FRAME_STALL);
+                let deadline = tokio::time::Instant::now() + budget;
+                let prefix = match tokio::time::timeout_at(deadline, read_frame(&mut stream)).await
                 {
-                    Ok(Ok(Some(header))) => header,
+                    Ok(Ok(Some(bytes))) => bytes,
                     Ok(_) => continue,
                     Err(_) => {
-                        tracing::warn!(stream = %stream.id(), "frame header stopped arriving; skipping it");
-                        let _ = stream.stop(0u32.into());
+                        tracing::warn!(stream = %stream.id(), "frame header missed deadline");
+                        // It does not say of which surface.
+                        for &id in frame_decoders.lock().keys() {
+                            let _ = recovery.send(decode::keyframe_request(id));
+                        }
                         continue;
                     }
+                };
+                let Ok((header, mut protected, sent_us)) = fec::parse(&prefix) else {
+                    continue;
                 };
                 at(format!(
                     "reading frame {} (stream {})",
@@ -510,25 +544,39 @@ pub fn start(
                 let started_us = epoch.elapsed().as_micros() as i64;
                 let local_us = frame_clock.lock().local_us(Instant::now());
                 frame_stats.lock().arrived(header.capture_us, local_us);
-                // One broken frame costs that frame (the decoder asks for
-                // a keyframe), not the rest of the session's video.
-                // Frames are read in order, so a stream whose data stops
-                // coming held up every later frame (minutes, seen after
-                // macOS had the client in the background, with the later
-                // frames already here). Past a second without progress the
-                // frame is given up: the decoder sees the gap and asks for
-                // a keyframe. One broken frame costs that frame, not the
-                // rest of the session's video.
+                // Keyframes may be large and are our recovery point.
+                // Give those the original no-progress timeout.
                 let mut data = Vec::new();
                 loop {
-                    match tokio::time::timeout(FRAME_STALL, stream.read_chunk(1 << 20, true)).await
-                    {
+                    let until = if header.keyframe {
+                        tokio::time::Instant::now() + FRAME_STALL
+                    } else {
+                        deadline
+                    };
+                    let read = stream.read_chunk(1 << 20, protected.is_none());
+                    match tokio::time::timeout_at(until, read).await {
                         Ok(Ok(Some(chunk))) => {
+                            if let Some(pic) = protected.as_mut() {
+                                let offset =
+                                    usize::try_from(chunk.offset)?.checked_sub(4 + prefix.len());
+                                match offset.and_then(|off| pic.push(off, &chunk.bytes)) {
+                                    Some(fec::Progress::Waiting) => continue,
+                                    Some(fec::Progress::Repaired) => {
+                                        tracing::debug!(seq = header.seq, "repaired video frame");
+                                        frame_stats.lock().repaired += 1;
+                                    }
+                                    Some(fec::Progress::Complete) => {}
+                                    None => continue 'frames,
+                                }
+                                data = protected.take().unwrap().finish();
+                                break;
+                            }
                             data.extend_from_slice(&chunk.bytes);
                             if data.len() > 256 * 1024 * 1024 {
                                 anyhow::bail!("frame {} is too large", header.seq);
                             }
                         }
+                        Ok(Ok(None)) if protected.is_some() => continue 'frames,
                         Ok(Ok(None)) => break,
                         Ok(Err(quinn::ReadError::ConnectionLost(e))) => return Err(e.into()),
                         Ok(Err(e)) => {
@@ -536,16 +584,14 @@ pub fn start(
                             continue 'frames;
                         }
                         Err(_) => {
-                            tracing::warn!(
-                                seq = header.seq,
-                                received = data.len(),
-                                "frame stopped arriving; skipping it"
-                            );
+                            tracing::warn!(seq = header.seq, "frame missed deadline");
+                            let _ = recovery.send(decode::keyframe_request(header.surface));
                             let _ = stream.stop(0u32.into());
                             continue 'frames;
                         }
                     }
                 }
+                drop(stream); // Stop any outstanding retransmission after repair.
                 if let Some(ms) = jitter_ms
                     && header.seq.is_multiple_of(3)
                 {
@@ -556,7 +602,7 @@ pub fn start(
                     tokio::time::sleep(Duration::from_secs_f64(secs)).await;
                 }
                 let now = Instant::now();
-                delivery.arrived(&header, data.len(), started_us, now);
+                delivery.arrived(&header, sent_us, data.len(), started_us, now);
                 // Hosts before protocol 17 ignore it.
                 if let Some(report) = delivery.report(now)
                     && let Ok(bytes) = oriel_proto::encode(&Datagram::Delivery(report))
@@ -599,7 +645,10 @@ pub fn start(
                 }
                 Ok(Datagram::Audio { seq, data }) => {
                     audio.1 += 1;
-                    if let Some((p, _)) = &dg_speaker.lock().player {
+                    // Locked while the device opens: that sound is lost.
+                    if let Some(speaker) = dg_speaker.try_lock()
+                        && let Some((p, _)) = &speaker.player
+                    {
                         p.push(seq, data);
                     }
                 }
@@ -638,7 +687,7 @@ pub fn start(
         hardware_decode,
         speaker,
         gamepads: pads,
-        mic: Arc::new(Mutex::new(mic)),
+        mic,
         rt: rt.clone(),
     }
 }

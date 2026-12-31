@@ -1,7 +1,7 @@
 //! The start window: a tile per paired host (click to connect, right-click
 //! for per-host options), sharing this computer, and dialogs for pairing and
 //! settings. Connections run in their own viewer window; when one ends the
-//! launcher comes back (and reconnects if the connection was lost).
+//! launcher comes back (a lost connection is made again in the viewer).
 
 use std::{
     sync::Arc,
@@ -26,6 +26,7 @@ use crate::{
     connection::{self, Connected, Reach},
     render::Renderer,
     session::UiEvent,
+    settings_ui::LiveAction,
     theme::{
         AMBER, BG, BLUE, CARD, CARD_HOVER, DEEP_BLUE, GREEN, MUTED, dialog_frame, paint_logo,
         primary_button, section_title, style,
@@ -195,6 +196,7 @@ pub fn run(
             paths.clone(),
             host.as_ref().and_then(|h| h.shared_hub_login()),
         ),
+        update: crate::update::UpdateState::new(),
         config,
         paths,
         host,
@@ -204,22 +206,29 @@ pub fn run(
         hosts: Vec::new(),
         reach: Default::default(),
         probe: None,
+        found: Default::default(),
         next_probe: Instant::now(),
+        wake: Arc::new(|| {}),
+        connect_to: None,
         connecting: None,
+        viewer: options.viewer.clone(),
+        next_viewer: None,
         pairing: None,
         pair_dialog: None,
         settings: None,
         status: String::new(),
-        reconnect: None,
         result: None,
         opened: Instant::now(),
         screenshot_taken: false,
         occluded: false,
     };
     let proxy = std::sync::Mutex::new(event_loop.create_proxy());
-    launcher.hub.set_wake(Arc::new(move || {
+    let wake: crate::hub::Wake = Arc::new(move || {
         let _ = proxy.lock().unwrap().send_event(UiEvent::Refresh);
-    }));
+    });
+    launcher.hub.set_wake(wake.clone());
+    launcher.update.set_wake(wake.clone());
+    launcher.wake = wake;
     launcher.reload_hosts();
     // Debugging aid for screenshots.
     match std::env::var("ORIEL_DEBUG_DIALOG").as_deref() {
@@ -249,38 +258,38 @@ pub fn run(
         launcher.status = format!("Cannot share this computer: {e:#}");
     }
     if let Some(target) = &options.connect {
-        launcher.connect(target.clone());
+        launcher.connect_to = Some(target.clone());
     }
     let mut first_viewer = true;
 
     loop {
         launcher.result = None;
         event_loop.run_app_on_demand(&mut launcher)?;
-        let Some(LauncherResult::Connected(connected, target)) = launcher.result.take() else {
+        let Some(LauncherResult::Connected(connected, viewer_options, prepared)) =
+            launcher.result.take()
+        else {
             if launcher.quit || !launcher.has_tray {
                 break;
             }
             continue;
         };
         launcher.window_wanted = true;
-        let viewer_options = match &options.viewer {
-            Some(v) => ViewerOptions {
-                target: target.clone(),
-                ..v.clone()
-            },
-            None => ViewerOptions::from_config(
-                &target,
-                launcher.config.clone(),
-                Some(launcher.paths.clone()),
-            ),
-        };
-        let exit = app::run(&mut event_loop, &launcher.rt, connected, viewer_options)?;
+        let target = viewer_options.target.clone();
+        let exit = app::run(
+            &mut event_loop,
+            &launcher.rt,
+            &launcher.paths,
+            connected,
+            *viewer_options,
+            prepared,
+        )?;
         tracing::info!(?exit, "viewer ended");
         // The session saves the settings changed in its menu.
         launcher.config =
             ClientConfig::load(&launcher.paths).unwrap_or_else(|_| launcher.config.clone());
         let quit = options.quit_with_viewer && first_viewer && !launcher.has_tray;
-        first_viewer = false;
+        // A reconnect continues the same viewer.
+        first_viewer &= matches!(exit, ViewerExit::Reconnect(_));
         match exit {
             ViewerExit::Closed if quit => break,
             ViewerExit::Closed | ViewerExit::Back => {
@@ -289,15 +298,14 @@ pub fn run(
                 }
                 launcher.status.clear();
             }
-            ViewerExit::Lost { reason, retry } => {
+            ViewerExit::Reconnect(o) => {
+                launcher.next_viewer = Some(*o);
+                launcher.status.clear();
+                launcher.connect_to = Some(target);
+            }
+            ViewerExit::Lost { reason } => {
                 launcher.status = format!("Disconnected from {target}: {reason}");
-                if retry {
-                    launcher.reconnect = Some(Reconnect {
-                        target,
-                        attempt: 1,
-                        at: Instant::now() + Duration::from_secs(1),
-                    });
-                } else if quit {
+                if quit {
                     break;
                 }
             }
@@ -312,19 +320,28 @@ pub fn run(
 }
 
 enum LauncherResult {
-    Connected(Connected, String),
+    /// With the viewer's options, and its window if that is ready.
+    Connected(Connected, Box<ViewerOptions>, Option<app::Prepared>),
 }
 
-struct Reconnect {
-    target: String,
-    attempt: u32,
-    at: Instant,
+/// A connection being opened.
+struct Connecting {
+    options: Box<ViewerOptions>,
+    pending: Pending<Connected>,
+    /// The viewer's window, made meanwhile (see [`app::Prepared`]).
+    prepared: Option<app::Prepared>,
+    /// Making it was tried.
+    prepare_tried: bool,
+    timeline: crate::timeline::Timeline,
 }
 
 const DIM_SCREEN: egui::Color32 = egui::Color32::from_rgb(0x3a, 0x3f, 0x50);
 /// The monitor glyph's bezel and stand, lighter than the tile behind them.
 const BEZEL: egui::Color32 = egui::Color32::from_rgb(0x48, 0x51, 0x6e);
 const BEZEL_HOVER: egui::Color32 = egui::Color32::from_rgb(0x5c, 0x68, 0x8c);
+
+/// `oriel connect` opens the start window when connecting takes longer.
+const SHOW_CONNECTING_AFTER: Duration = Duration::from_millis(700);
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -367,6 +384,7 @@ struct Launcher {
     config: ClientConfig,
     /// The optional hub account.
     hub: crate::hub::HubState,
+    update: crate::update::UpdateState,
     host: Option<Box<dyn HostControl>>,
     rt: Arc<tokio::runtime::Runtime>,
     gfx: Option<(Arc<Window>, Renderer, egui_winit::State)>,
@@ -374,16 +392,25 @@ struct Launcher {
     hosts: Vec<oriel_net::TrustedPeer>,
     /// Whether each host (by name) answered the last check.
     reach: std::collections::HashMap<String, connection::Reach>,
-    /// A running check of all hosts, and the names it covers.
-    probe: Option<(Vec<String>, Pending<Vec<connection::Reach>>)>,
+    /// A running check of all hosts, and what it found since last looked.
+    probe: Option<Pending<()>>,
+    found: Arc<Mutex<Vec<(String, connection::Reach)>>>,
     next_probe: Instant,
-    connecting: Option<(String, Pending<Connected>)>,
+    /// Wakes the UI when background work has news.
+    wake: crate::hub::Wake,
+    /// Connect to this host next (see `start_connecting`).
+    connect_to: Option<String>,
+    connecting: Option<Connecting>,
+    /// Use these settings for every connection instead of the saved ones.
+    viewer: Option<ViewerOptions>,
+    /// Options for the next connection to their host, from a viewer that
+    /// reconnects.
+    next_viewer: Option<ViewerOptions>,
     pairing: Option<Pending<String>>,
     pair_dialog: Option<PairDialog>,
     /// The open settings dialog.
     settings: Option<SettingsDialog>,
     status: String,
-    reconnect: Option<Reconnect>,
     result: Option<LauncherResult>,
     opened: Instant,
     screenshot_taken: bool,
@@ -394,6 +421,7 @@ struct Launcher {
 
 enum Action {
     Hub(crate::hub::HubAction),
+    Update(crate::update::UpdateAction),
     Connect(String),
     Forget(String),
     OpenPair,
@@ -409,7 +437,6 @@ enum Action {
     AllowPairing,
     StopPairing,
     Kick(usize),
-    CancelReconnect,
 }
 
 /// The settings dialog: the defaults, or one host's settings.
@@ -450,57 +477,134 @@ impl Launcher {
     }
 
     fn reload_hosts(&mut self) {
-        self.hosts = TrustStore::load(&self.paths.known_hosts())
+        let hosts = TrustStore::load(&self.paths.known_hosts())
             .map(|s| s.peers)
             .unwrap_or_default();
-        self.next_probe = Instant::now();
+        if hosts != self.hosts {
+            self.hosts = hosts;
+            self.next_probe = Instant::now();
+        }
+    }
+
+    /// Whether `host` can be reached: by the last check, or through the hub.
+    /// The hub knows at once, a check of a host that is off takes seconds.
+    fn reach(&self, host: &oriel_net::TrustedPeer) -> Option<Reach> {
+        match self.reach.get(&host.name).copied() {
+            None | Some(Reach::Offline) if self.hub.online(&host.fingerprint) == Some(true) => {
+                Some(Reach::Online)
+            }
+            checked => checked,
+        }
     }
 
     /// Check which hosts are up, every [`PROBE_INTERVAL`] while the window
     /// is open.
     fn poll_probe(&mut self) {
-        if let Some((names, pending)) = &self.probe {
-            let Some(result) = pending.lock().take() else {
-                return;
-            };
-            if let Ok(results) = result {
-                self.reach = names.iter().cloned().zip(results).collect();
-            }
-            self.probe = None;
-            self.next_probe = Instant::now() + PROBE_INTERVAL;
+        let found = std::mem::take(&mut *self.found.lock());
+        if !found.is_empty() {
+            self.reach.extend(found);
             if let Some((window, ..)) = &self.gfx {
                 window.request_redraw();
             }
         }
+        if let Some(pending) = &self.probe {
+            if pending.lock().take().is_none() {
+                return;
+            }
+            self.probe = None;
+            self.next_probe = Instant::now() + PROBE_INTERVAL;
+        }
         if self.gfx.is_none()
             || self.hosts.is_empty()
+            || self.connect_to.is_some()
             || self.connecting.is_some()
             || Instant::now() < self.next_probe
         {
             return;
         }
         let hosts = self.hosts.clone();
-        let pending: Pending<Vec<connection::Reach>> = Default::default();
+        let pending: Pending<()> = Default::default();
+        let (found, wake) = (self.found.clone(), self.wake.clone());
         let out = pending.clone();
         let paths = self.paths.clone();
         self.rt.spawn(async move {
-            let result = connection::probe(&paths, &hosts).await;
+            let result = connection::probe(&paths, &hosts, move |name, reach| {
+                found.lock().push((name.to_string(), reach));
+                wake();
+            })
+            .await;
             *out.lock() = Some(result);
         });
-        self.probe = Some((self.hosts.iter().map(|h| h.name.clone()).collect(), pending));
+        self.probe = Some(pending);
     }
 
-    fn connect(&mut self, target: String) {
+    /// Connect to `connect_to`. `early` is before there is a window, which
+    /// may be too soon to know the screen's size.
+    fn start_connecting(&mut self, event_loop: &ActiveEventLoop, early: bool) {
+        if self.connect_to.is_none() {
+            return;
+        }
+        // The viewer opens where the start window is, as a rule.
+        let monitor = self.gfx.as_ref().and_then(|(w, ..)| w.current_monitor());
+        let screen = app::screen(monitor, event_loop);
+        if early && screen.is_none() {
+            return;
+        }
+        let Some(target) = self.connect_to.take() else {
+            return;
+        };
+        let timeline = crate::timeline::Timeline::start();
+        let next = self.next_viewer.take().filter(|o| o.target == target);
+        let mut options = match (next, &self.viewer) {
+            (Some(o), _) => o,
+            (None, Some(v)) => ViewerOptions {
+                target: target.clone(),
+                ..v.clone()
+            },
+            (None, None) => {
+                ViewerOptions::from_config(&target, self.config.clone(), Some(self.paths.clone()))
+            }
+        };
+        options.fit_screen(screen.as_ref());
         let pending: Pending<Connected> = Default::default();
-        let out = pending.clone();
-        let paths = self.paths.clone();
-        let t = target.clone();
+        let (out, wake) = (pending.clone(), self.wake.clone());
+        let (paths, settings) = (self.paths.clone(), options.settings.clone());
+        let (t, times) = (target.clone(), timeline.clone());
         self.rt.spawn(async move {
-            let result = connection::connect(&paths, &t).await;
+            let result = connection::connect(&paths, &t, Some(settings), times).await;
             *out.lock() = Some(result);
+            wake();
         });
         self.status = format!("Connecting to {target}…");
-        self.connecting = Some((target, pending));
+        self.connecting = Some(Connecting {
+            options: Box::new(options),
+            pending,
+            prepared: None,
+            // Android has one window, which this one uses until then.
+            prepare_tried: cfg!(target_os = "android"),
+            timeline,
+        });
+        if let Some((window, ..)) = &self.gfx {
+            window.request_redraw();
+        }
+    }
+
+    /// Make the viewer's window while the connection opens.
+    fn prepare_viewer(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(c) = &mut self.connecting else {
+            return;
+        };
+        if std::mem::replace(&mut c.prepare_tried, true) {
+            return;
+        }
+        match app::Prepared::new(event_loop, &c.options) {
+            Ok(p) => {
+                c.prepared = Some(p);
+                c.timeline.mark("window");
+            }
+            // The viewer tries again, and reports it.
+            Err(e) => tracing::debug!("cannot prepare the viewer: {e:#}"),
+        }
     }
 
     fn save_config(&mut self) {
@@ -515,9 +619,12 @@ impl Launcher {
                 let rt = self.rt.handle().clone();
                 self.hub.apply(a, &rt);
             }
+            Action::Update(a) => {
+                let rt = self.rt.handle().clone();
+                self.update.apply(a, &rt);
+            }
             Action::Connect(target) => {
-                self.reconnect = None;
-                self.connect(target);
+                self.connect_to = Some(target);
             }
             Action::Forget(name) => {
                 let mut store = TrustStore::load(&self.paths.known_hosts()).unwrap_or_default();
@@ -623,10 +730,6 @@ impl Launcher {
                     host.kick(id);
                 }
             }
-            Action::CancelReconnect => {
-                self.reconnect = None;
-                self.status.clear();
-            }
         }
     }
 
@@ -680,7 +783,7 @@ impl Launcher {
                 return;
             }
         };
-        let renderer = match Renderer::new(window.clone()) {
+        let renderer = match Renderer::new(window.clone(), false) {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("cannot initialise rendering: {e:#}");
@@ -714,7 +817,8 @@ impl Launcher {
         let Some(tray) = &self.tray else { return };
         for action in tray.poll() {
             match action {
-                TrayAction::Open => self.open_window(event_loop),
+                // The window offers the update.
+                TrayAction::Open | TrayAction::Update => self.open_window(event_loop),
                 TrayAction::Kick(id) => self.apply(Action::Kick(id)),
                 TrayAction::TogglePairing => {
                     let pairing = self
@@ -752,33 +856,32 @@ impl Launcher {
             self.tray_updated = Instant::now();
             let host = self.host.as_deref();
             if let Some(tray) = &mut self.tray {
-                tray.update(host);
+                tray.update(host, self.update.available());
             }
         }
     }
 
     /// Collect finished background work.
     fn poll(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some((target, pending)) = &self.connecting {
-            let done = pending.lock().take();
-            if let Some(result) = done {
-                let target = target.clone();
-                self.connecting = None;
+        if let Some(c) = &self.connecting {
+            let done = c.pending.lock().take();
+            if let Some(result) = done
+                && let Some(c) = self.connecting.take()
+            {
+                let target = &c.options.target;
                 match result {
                     Ok(connected) => {
                         self.status.clear();
-                        self.reconnect = None;
-                        self.result = Some(LauncherResult::Connected(connected, target));
+                        self.result =
+                            Some(LauncherResult::Connected(connected, c.options, c.prepared));
                         event_loop.exit();
                         return;
                     }
                     Err(e) => {
                         self.status = format!("Cannot connect to {target}: {e:#}");
                         self.next_probe = Instant::now();
-                        if let Some(r) = &mut self.reconnect {
-                            r.attempt += 1;
-                            r.at = Instant::now()
-                                + Duration::from_secs((r.attempt as u64 * 2).min(15));
+                        if self.gfx.is_none() && self.window_wanted {
+                            self.create_window(event_loop);
                         }
                     }
                 }
@@ -806,14 +909,10 @@ impl Launcher {
         if self.hub.poll(&rt) {
             self.reload_hosts();
         }
-        if self.connecting.is_none()
-            && let Some(r) = &self.reconnect
-            && Instant::now() >= r.at
-        {
-            let target = r.target.clone();
-            let attempt = r.attempt;
-            self.connect(target.clone());
-            self.status = format!("Reconnecting to {target} (attempt {attempt})…");
+        if self.update.poll(self.config.check_updates, &rt) {
+            tracing::info!("the installer is running, quitting");
+            self.quit = true;
+            event_loop.exit();
         }
     }
 
@@ -837,7 +936,8 @@ impl Launcher {
             .show(root, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     self.header(ui, &mut actions);
-                    self.status_banner(ui, &mut actions);
+                    self.status_banner(ui);
+                    self.update_banner(ui, &mut actions);
                     ui.add_space(16.0);
                     section_title(ui, "Computers");
                     self.host_tiles(ui, &mut actions);
@@ -877,7 +977,7 @@ impl Launcher {
         });
     }
 
-    fn status_banner(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    fn status_banner(&self, ui: &mut egui::Ui) {
         if self.status.is_empty() {
             return;
         }
@@ -892,10 +992,32 @@ impl Launcher {
                         ui.spinner();
                     }
                     ui.add(egui::Label::new(&self.status).wrap());
-                    if self.reconnect.is_some() && ui.button("Cancel").clicked() {
-                        actions.push(Action::CancelReconnect);
-                    }
                 });
+            });
+    }
+
+    /// A newer build, and how installing it goes.
+    fn update_banner(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        use crate::update::Status;
+        let Some(update) = self.update.view() else {
+            return;
+        };
+        if matches!(
+            update.status,
+            Status::Idle | Status::Checking | Status::UpToDate
+        ) {
+            return;
+        }
+        ui.add_space(12.0);
+        egui::Frame::new()
+            .fill(CARD)
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if let Some(a) = crate::settings_ui::update_status(ui, &update) {
+                    actions.push(Action::Update(a));
+                }
             });
     }
 
@@ -927,8 +1049,11 @@ impl Launcher {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(14.0, 14.0);
             for h in &self.hosts {
-                let connecting = self.connecting.as_ref().is_some_and(|(t, _)| *t == h.name);
-                let reach = self.reach.get(&h.name).copied();
+                let connecting = self
+                    .connecting
+                    .as_ref()
+                    .is_some_and(|c| c.options.target == h.name);
+                let reach = self.reach(h);
                 // Unreachable hosts are dimmed but can still be tried.
                 let dim = matches!(reach, Some(Reach::Offline)) && !connecting;
                 let (rect, response) = ui.allocate_exact_size(tile, egui::Sense::click());
@@ -1228,9 +1353,11 @@ impl Launcher {
         let Some(dialog) = &mut self.settings else {
             return;
         };
-        // The defaults dialog's App tab shows the hub account.
+        // The defaults dialog's App tab shows the hub account and
+        // updates.
         if dialog.host.is_none() {
             dialog.panel.hub = Some(self.hub.view.clone());
+            dialog.panel.update = self.update.view();
         }
         let screen = ctx.content_rect();
         // One size on every tab, within the window; what does not fit
@@ -1294,8 +1421,10 @@ impl Launcher {
                     actions.push(Action::SettingsChanged);
                 }
                 for action in outcome.actions {
-                    if let crate::settings_ui::LiveAction::Hub(a) = action {
-                        actions.push(Action::Hub(a));
+                    match action {
+                        LiveAction::Hub(a) => actions.push(Action::Hub(a)),
+                        LiveAction::Update(a) => actions.push(Action::Update(a)),
+                        LiveAction::SelectDisplay(_) => {}
                     }
                 }
                 ui.add_space(12.0);
@@ -1317,7 +1446,10 @@ impl Launcher {
 
 impl ApplicationHandler<UiEvent> for Launcher {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gfx.is_none() && self.window_wanted {
+        // `oriel connect` needs only the viewer's window, unless connecting
+        // takes long or fails (see `about_to_wait`).
+        let only_viewer = self.connecting.is_some() && !cfg!(target_os = "android");
+        if self.gfx.is_none() && self.window_wanted && !only_viewer {
             self.create_window(event_loop);
         }
     }
@@ -1416,8 +1548,29 @@ impl ApplicationHandler<UiEvent> for Launcher {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UiEvent) {
         #[cfg(target_os = "android")]
-        if matches!(event, UiEvent::Back) {
-            self.back();
+        match event {
+            UiEvent::Back => self.back(),
+            UiEvent::Input(input) => {
+                use crate::android::Input;
+                let Some((window, _, egui)) = &mut self.gfx else {
+                    return;
+                };
+                let id = window.id();
+                match input {
+                    Input::Touch(touch, _) => {
+                        self.window_event(event_loop, id, WindowEvent::Touch(touch));
+                    }
+                    Input::Window(event) if crate::android::is_mouse_back(&event) => self.back(),
+                    Input::Window(event) => self.window_event(event_loop, id, event),
+                    Input::Key(key) => {
+                        key.feed_egui(egui.egui_input_mut());
+                        window.request_redraw();
+                    }
+                    Input::Motion(..) | Input::Microphone(_) => {}
+                }
+                return;
+            }
+            _ => {}
         }
         // Take the news before the redraw: it can come before
         // `about_to_wait`.
@@ -1447,6 +1600,10 @@ impl ApplicationHandler<UiEvent> for Launcher {
         #[cfg(target_os = "android")]
         if matches!(cause, StartCause::Init) && crate::android::app().native_window().is_some() {
             self.resumed(event_loop);
+        }
+        // `oriel connect`: before opening the start window, if possible.
+        if matches!(cause, StartCause::Init) {
+            self.start_connecting(event_loop, true);
         }
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.poll(event_loop);
@@ -1479,6 +1636,20 @@ impl ApplicationHandler<UiEvent> for Launcher {
             }
         }
         self.poll(event_loop);
+        if self.result.is_some() {
+            return;
+        }
+        self.start_connecting(event_loop, false);
+        self.prepare_viewer(event_loop);
+        if self.gfx.is_none()
+            && self.window_wanted
+            && !cfg!(target_os = "android")
+            && self.connecting.as_ref().is_some_and(|c| {
+                c.timeline.elapsed() > SHOW_CONNECTING_AFTER && c.pending.lock().is_none()
+            })
+        {
+            self.create_window(event_loop);
+        }
         #[cfg(windows)]
         self.poll_tray(event_loop);
         if self
@@ -1497,7 +1668,6 @@ impl ApplicationHandler<UiEvent> for Launcher {
             || self.connecting.is_some()
             || self.pairing.is_some()
             || self.probe.is_some()
-            || self.reconnect.is_some()
             || self.hub.view.login.is_some()
             || std::env::var_os("ORIEL_DEBUG_SCREENSHOT").is_some();
         event_loop.set_control_flow(if waiting {

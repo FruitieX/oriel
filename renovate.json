@@ -6,8 +6,20 @@
   "packageRules": [
     {
       "description": "windows-core must match the version the windows crate uses",
-      "matchPackageNames": ["windows", "windows-core"],
+      "matchPackageNames": [
+        "windows",
+        "windows-core"
+      ],
       "groupName": "windows-rs"
+    },
+    {
+      "description": "egui-wgpu and egui-winit must match egui",
+      "matchPackageNames": [
+        "egui",
+        "egui-wgpu",
+        "egui-winit"
+      ],
+      "groupName": "egui"
     }
   ]
 }

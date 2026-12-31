@@ -1450,6 +1450,12 @@ impl PyroEncoder {
     }
 
     pub fn encode_pixel_buffer(&mut self, buf: &crate::PixelBuffer) -> Result<EncodedFrame> {
+        // The encode runs on a plain thread, which has no autorelease pool
+        // to drain what Metal autoreleases (command buffers and the like).
+        objc2::rc::autoreleasepool(|_| self.encode_pixel_buffer_inner(buf))
+    }
+
+    fn encode_pixel_buffer_inner(&mut self, buf: &crate::PixelBuffer) -> Result<EncodedFrame> {
         let started = Instant::now();
         // Kept until `finish` has waited for the GPU.
         let input = match self
@@ -1544,6 +1550,15 @@ mod metal {
         /// Record the decode with `decode(command_buffer, planes)`, run it
         /// and wait until the GPU has finished.
         pub fn run(
+            &self,
+            decode: impl FnOnce(*mut c_void, [*mut c_void; 3]) -> Result<()>,
+        ) -> Result<()> {
+            // Decoding runs on a plain thread, with no autorelease pool to
+            // drain the command buffer otherwise.
+            objc2::rc::autoreleasepool(|_| self.run_inner(decode))
+        }
+
+        fn run_inner(
             &self,
             decode: impl FnOnce(*mut c_void, [*mut c_void; 3]) -> Result<()>,
         ) -> Result<()> {

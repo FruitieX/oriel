@@ -8,8 +8,8 @@ use oriel_proto::{Codec, VirtualMode};
 use crate::{
     config::{
         CAPTURE_CHOICES, CODEC_CHOICES, CODER_CHOICES, ClientConfig, HostPrefs, MENU_BUTTON_STYLES,
-        MOUSE_MODES, RATE_SENSITIVITIES, Resolution, SMOOTHING_CHOICES, WARNING_STYLES,
-        codec_choice_strings, format_resolution, format_virtual_mode,
+        MOUSE_MODES, RATE_SENSITIVITIES, Resolution, SMOOTHING_CHOICES, TOUCH_SCHEMES,
+        WARNING_STYLES, codec_choice_strings, format_resolution, format_virtual_mode,
     },
     keymap::{Command, Shortcut},
     theme::{self, AMBER},
@@ -33,6 +33,8 @@ pub struct Live {
     pub virtual_ok: bool,
     /// The mode of the client's own screen.
     pub monitor_mode: Option<VirtualMode>,
+    /// That screen's [`crate::config::Screen::id`].
+    pub screen: Option<String>,
     /// Resolutions the streamed display can switch to.
     pub modes: Vec<(u32, u32)>,
     pub host_codecs: Vec<Codec>,
@@ -45,6 +47,8 @@ pub enum LiveAction {
     SelectDisplay(u32),
     /// The hub account (start window only).
     Hub(crate::hub::HubAction),
+    /// Updating the app (start window only).
+    Update(crate::update::UpdateAction),
 }
 
 #[derive(Default)]
@@ -66,6 +70,8 @@ pub struct Panel {
     )>,
     /// The hub account section of the App tab (start window only).
     pub hub: Option<crate::hub::HubView>,
+    /// The update section of the App tab (start window on Windows only).
+    pub update: Option<crate::update::UpdateView>,
 }
 
 impl Panel {
@@ -76,6 +82,7 @@ impl Panel {
             hint: String::new(),
             devices: None,
             hub: None,
+            update: None,
         }
     }
 
@@ -148,7 +155,7 @@ impl Panel {
                     Tab::Input => self.input_tab(ui, &mut rows),
                     Tab::Sound => self.sound_tab(ui, &mut rows, live),
                     Tab::Interface => interface_tab(ui, &mut rows),
-                    Tab::App => app_tab(ui, &mut rows, self.hub.as_mut()),
+                    Tab::App => app_tab(ui, &mut rows, self.hub.as_mut(), self.update.as_ref()),
                 }
             });
         rows.outcome
@@ -166,6 +173,63 @@ impl Panel {
                 |h| &mut h.mouse,
                 &MOUSE_MODES,
             );
+            if cfg!(target_os = "android") {
+                rows.choice(
+                    ui,
+                    "Touch",
+                    "Tap and drag, Tap and scroll: tap what you want to click; dragging \
+                     holds the left button or scrolls (then hold before dragging). \
+                     Touchpad: slide anywhere to move the pointer, tap to click, tap \
+                     and then slide to drag.",
+                    |c| c.touch.clone(),
+                    |c, v| c.touch = v,
+                    |h| &mut h.touch,
+                    &TOUCH_SCHEMES,
+                );
+                rows.row(
+                    ui,
+                    "Pointer speed",
+                    "How far the pointer moves when touch works as a touchpad",
+                    |c| c.touchpad_speed,
+                    |c, v| c.touchpad_speed = v,
+                    |h| &mut h.touchpad_speed,
+                    |ui, v, _| {
+                        ui.add(
+                            egui::Slider::new(v, 0.25..=4.0)
+                                .logarithmic(true)
+                                .step_by(0.05)
+                                .suffix("×"),
+                        );
+                    },
+                );
+                rows.toggle(
+                    ui,
+                    "Mouse buttons",
+                    "Show them when touch is a touchpad",
+                    "Hold a button on the screen while another finger moves the pointer",
+                    |c| c.touch_buttons,
+                    |c, v| c.touch_buttons = v,
+                    |h| &mut h.touch_buttons,
+                );
+                rows.toggle(
+                    ui,
+                    "Key row",
+                    "Show it without the keyboard too",
+                    "Keys that phones lack, above the keyboard",
+                    |c| c.key_row_always,
+                    |c, v| c.key_row_always = v,
+                    |h| &mut h.key_row_always,
+                );
+                rows.row(
+                    ui,
+                    "Keys in it",
+                    "Tap a key to move or remove it",
+                    |c| c.key_row.clone(),
+                    |c, v| c.key_row = v,
+                    |h| &mut h.key_row,
+                    key_row_editor,
+                );
+            }
             rows.row(
                 ui,
                 "Scroll speed",
@@ -438,8 +502,32 @@ impl Panel {
 
 fn display_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
     let host = rows.host.unwrap_or_default().to_string();
+    grid(ui, "input-only", |ui| {
+        rows.toggle(
+            ui,
+            "Input only",
+            "No picture or sound",
+            "Send only the keyboard, mouse (captured), controllers and clipboard: for a \
+             computer whose own screen you can see. Changing it reconnects.",
+            |_| false,
+            |_, _| {},
+            |h| &mut h.input_only,
+        );
+    });
+    ui.add_space(10.0);
+    if rows.config.effective(Some(&host)).input_only {
+        grid(ui, "display", |ui| fullscreen_row(ui, rows));
+        return;
+    }
     if let Some(live) = live {
         let effective = rows.config.effective(Some(&host));
+        let screen = live.screen.as_deref();
+        let resolution = rows.config.resolution(&host, screen);
+        let remembered = rows
+            .config
+            .hosts
+            .get(&host)
+            .map_or(1.0, |h| h.scale_on(screen));
         theme::section_title(ui, "Stream");
         ui.horizontal_wrapped(|ui| {
             for (id, name) in &live.displays {
@@ -471,7 +559,31 @@ fn display_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
         ui.add_space(10.0);
         grid(ui, "display", |ui| {
             if let Some(mode) = effective.virtual_display {
-                virtual_mode_rows(ui, rows, &host, live, mode, effective.resolution);
+                virtual_mode_rows(ui, rows, &host, live, mode, resolution, remembered);
+                // Only macOS hosts mirror their displays onto it.
+                let platform = rows
+                    .config
+                    .hosts
+                    .get(&host)
+                    .and_then(|h| h.platform.as_deref());
+                if platform == Some("macos") {
+                    let mut on = effective.mirror_display;
+                    ui.label("Mirror");
+                    if ui
+                        .checkbox(&mut on, "The Mac's own desktop")
+                        .on_hover_text(
+                            "The Mac's displays show the extra display, so the windows \
+                             already open are on it, at this size. Undone when you \
+                             disconnect",
+                        )
+                        .changed()
+                    {
+                        rows.config.host_mut(&host).mirror_display = Some(on);
+                        rows.outcome.changed = true;
+                    }
+                    ui.label("");
+                    ui.end_row();
+                }
             } else if !live.modes.is_empty() {
                 ui.label("Resolution")
                     .on_hover_text("Switches the host's display for the session");
@@ -480,17 +592,13 @@ fn display_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
                     Resolution::Client(_) => "This screen".to_string(),
                     Resolution::Host => "Host's own".to_string(),
                 };
-                let current = effective.resolution;
-                let scale = match current {
-                    Resolution::Client(s) => s,
-                    _ => 1.0,
-                };
+                let current = resolution;
                 let mut value = current;
                 egui::ComboBox::from_id_salt("resolution")
                     .width(rows.field)
                     .selected_text(label(value))
                     .show_ui(ui, |ui| {
-                        let choices = [Resolution::Host, Resolution::Client(scale)]
+                        let choices = [Resolution::Host, Resolution::Client(remembered)]
                             .into_iter()
                             .chain(live.modes.iter().map(|&(w, h)| Resolution::Fixed(w, h)));
                         for r in choices {
@@ -511,7 +619,7 @@ fn display_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
                     value = Resolution::Client(v);
                 }
                 if value != current {
-                    save_resolution(rows, &host, value);
+                    save_resolution(rows, &host, screen, value);
                 }
             }
             fullscreen_row(ui, rows);
@@ -539,6 +647,7 @@ fn fullscreen_row(ui: &mut Ui, rows: &mut Rows) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn virtual_mode_rows(
     ui: &mut Ui,
     rows: &mut Rows,
@@ -546,6 +655,7 @@ fn virtual_mode_rows(
     live: &Live,
     mode: VirtualMode,
     resolution: Resolution,
+    remembered: f32,
 ) {
     let mut sizes = vec![
         (1280, 720),
@@ -589,7 +699,7 @@ fn virtual_mode_rows(
                 .selectable_label(follows.is_some(), "This screen")
                 .clicked()
             {
-                follow = Some(follows.unwrap_or(1.0));
+                follow = Some(remembered);
             }
             for (w, h) in sizes {
                 let label = if native(w, h) {
@@ -636,6 +746,7 @@ fn virtual_mode_rows(
         save_resolution(
             rows,
             host,
+            live.screen.as_deref(),
             follow.map_or(Resolution::Host, Resolution::Client),
         );
     }
@@ -717,10 +828,9 @@ fn video_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
                 rows.choice(
                     ui,
                     "Bitrate reacts",
-                    "How readily automatic bitrate takes network delay and loss for \
-                     congestion. Quickly cuts at the first sign of delay; tolerantly \
-                     waits for congestion that lasts, for links that jitter without \
-                     being full (5G, busy Wi-Fi)",
+                    "Balanced adapts to jitter on mobile and Wi-Fi links. Quickly cuts \
+                     at the first sign of delay. Tolerantly waits longer for congestion \
+                     to persist.",
                     |c| c.rate_sensitivity.clone(),
                     |c, v| c.rate_sensitivity = v,
                     |h| &mut h.rate_sensitivity,
@@ -791,16 +901,28 @@ fn video_tab(ui: &mut Ui, rows: &mut Rows, live: Option<&Live>) {
                 &CAPTURE_CHOICES,
             );
         }
-        rows.choice(
+        rows.toggle(
             ui,
-            "Smoothness",
-            "Holds frames briefly so that uneven network delay (jitter) does not \
-             make motion stutter; adds that much latency",
-            |c| c.smoothing.clone(),
-            |c, v| c.smoothing = v,
-            |h| &mut h.smoothing,
-            &SMOOTHING_CHOICES,
+            "Low latency",
+            "Show frames immediately",
+            "For fast Wi-Fi or Ethernet. Bypasses Smoothness, reduces the host's frame queue \
+             and prefers immediate display. May cause tearing or stutter on uneven links.",
+            |c| c.low_latency,
+            |c, v| c.low_latency = v,
+            |h| &mut h.low_latency,
         );
+        if !rows.config.effective(rows.host).low_latency {
+            rows.choice(
+                ui,
+                "Smoothness",
+                "Holds frames briefly so that uneven network delay (jitter) does not \
+             make motion stutter; adds that much latency",
+                |c| c.smoothing.clone(),
+                |c, v| c.smoothing = v,
+                |h| &mut h.smoothing,
+                &SMOOTHING_CHOICES,
+            );
+        }
         rows.row(
             ui,
             "Frame rate",
@@ -887,7 +1009,12 @@ fn interface_tab(ui: &mut Ui, rows: &mut Rows) {
     });
 }
 
-fn app_tab(ui: &mut Ui, rows: &mut Rows, hub: Option<&mut crate::hub::HubView>) {
+fn app_tab(
+    ui: &mut Ui,
+    rows: &mut Rows,
+    hub: Option<&mut crate::hub::HubView>,
+    update: Option<&crate::update::UpdateView>,
+) {
     // Starting at login and sharing are for desktops.
     #[cfg(not(target_os = "android"))]
     {
@@ -939,6 +1066,21 @@ fn app_tab(ui: &mut Ui, rows: &mut Rows, hub: Option<&mut crate::hub::HubView>) 
     }
     ui.label(egui::RichText::new("About").strong());
     ui.add_space(4.0);
+    if let Some(update) = update {
+        if let Some(a) = update_status(ui, update) {
+            rows.outcome.actions.push(LiveAction::Update(a));
+        }
+        let auto = ui
+            .checkbox(
+                &mut rows.config.check_updates,
+                "Check for updates automatically",
+            )
+            .on_hover_text("Asks GitHub once a day. Nothing is installed until you say so.");
+        if auto.changed() {
+            rows.outcome.changed = true;
+        }
+        ui.add_space(6.0);
+    }
     grid(ui, "about", |ui| {
         for (label, value) in crate::build_info() {
             ui.label(label);
@@ -947,6 +1089,63 @@ fn app_tab(ui: &mut Ui, rows: &mut Rows, hub: Option<&mut crate::hub::HubView>) 
             ui.end_row();
         }
     });
+}
+
+/// Looking for a newer build and installing it; also on the start window.
+pub fn update_status(
+    ui: &mut Ui,
+    update: &crate::update::UpdateView,
+) -> Option<crate::update::UpdateAction> {
+    use crate::update::{Status, UpdateAction};
+    let mut action = None;
+    let mut act = |a: UpdateAction| action = Some(a);
+    let busy = |ui: &mut Ui, text: &str| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(text);
+        });
+    };
+    match &update.status {
+        Status::Checking => busy(ui, "Looking for a newer build…"),
+        Status::Downloading(percent) => {
+            busy(ui, &format!("Downloading the update… {percent}%"));
+        }
+        Status::Installing => busy(ui, "Allow the installer when Windows asks…"),
+        Status::Available(release) => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Build {} is available.", release.build));
+                if !update.installed {
+                    if ui.add(theme_primary("Open download page")).clicked() {
+                        act(UpdateAction::Open(release.clone()));
+                    }
+                } else if ui.add(theme_primary("Update now")).clicked() {
+                    act(UpdateAction::Install(release.clone()));
+                }
+            });
+            if update.installed {
+                theme::note(
+                    ui,
+                    "oriel closes and opens again when done. Anyone connected to this \
+                     computer is disconnected meanwhile.",
+                );
+            }
+        }
+        Status::Idle | Status::UpToDate | Status::Failed(_) => {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Check for updates").clicked() {
+                    act(UpdateAction::Check);
+                }
+                if matches!(update.status, Status::UpToDate) {
+                    ui.label(egui::RichText::new("This is the newest build.").color(theme::MUTED));
+                }
+            });
+            if let Status::Failed(error) = &update.status {
+                let text = egui::RichText::new(format!("Update failed: {error}"));
+                ui.add(egui::Label::new(text.color(AMBER)).wrap());
+            }
+        }
+    }
+    action
 }
 
 /// Narrower than this, rows stack: label above control.
@@ -967,6 +1166,80 @@ fn grid(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
         .spacing([16.0, 10.0])
         .min_col_width(110.0)
         .show(ui, add);
+}
+
+/// The keys of a key row, each with a menu to move or remove it, and
+/// choices to add more: ready ones, or a key for the modifiers ticked.
+fn key_row_editor(ui: &mut Ui, row: &mut String, width: f32) {
+    use crate::keymap::{DEFAULT_KEY_ROW, KEY_ROW_CHOICES, RowKey, key_row, row_key};
+    let mut keys: Vec<String> = key_row(row).into_iter().map(|(label, _)| label).collect();
+    let before = keys.clone();
+    ui.vertical(|ui| {
+        ui.set_max_width(width);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            for (i, key) in before.iter().enumerate() {
+                ui.menu_button(key, |ui| {
+                    if i > 0 && ui.button("Move left").clicked() {
+                        keys.swap(i, i - 1);
+                    }
+                    if i + 1 < before.len() && ui.button("Move right").clicked() {
+                        keys.swap(i, i + 1);
+                    }
+                    if ui.button("Remove").clicked() {
+                        keys.remove(i);
+                    }
+                });
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let id = ui.scope_id().with("key-row-modifiers");
+            let mut on: [bool; 4] = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+            let names = ["Ctrl", "Alt", "Shift", "Win"];
+            let prefix: String = names
+                .iter()
+                .zip(on)
+                .filter(|(_, on)| *on)
+                .map(|(name, _)| format!("{name}+"))
+                .collect();
+            egui::ComboBox::from_id_salt("key-row-add")
+                .selected_text(if prefix.is_empty() {
+                    "Add…".to_string()
+                } else {
+                    format!("Add {prefix}…")
+                })
+                .show_ui(ui, |ui| {
+                    let plain = |k: &&&str| {
+                        prefix.is_empty()
+                            || matches!(row_key(k), Some(RowKey::Chord(c)) if c.len() == 1)
+                    };
+                    let characters = ('A'..='Z').chain('0'..='9').map(String::from);
+                    let named = KEY_ROW_CHOICES.iter().filter(plain).map(|k| k.to_string());
+                    // Alone, letters are what the keyboard is for.
+                    let characters = characters.filter(|_| !prefix.is_empty());
+                    for key in characters.chain(named) {
+                        let key = format!("{prefix}{key}");
+                        if ui.selectable_label(false, &key).clicked() {
+                            keys.push(key);
+                            on = [false; 4];
+                        }
+                    }
+                });
+            for (name, on) in names.iter().zip(&mut on) {
+                ui.toggle_value(on, *name);
+            }
+            ui.data_mut(|d| d.insert_temp(id, on));
+            if row.as_str() != DEFAULT_KEY_ROW && ui.small_button("Original keys").clicked() {
+                keys = key_row(DEFAULT_KEY_ROW)
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect();
+            }
+        });
+    });
+    if keys != before {
+        *row = keys.join(" ");
+    }
 }
 
 /// Rows that edit one setting: the default, or the host's override.
@@ -1160,8 +1433,10 @@ fn combo(ui: &mut Ui, id: &str, value: &mut String, choices: &[(&str, &str)], wi
 /// The scale slider of "This screen". Returns a new scale once dragging
 /// ends: each change switches the host's display mode.
 fn scale_row(ui: &mut Ui, scale: f32) -> Option<f32> {
-    ui.label("Scale")
-        .on_hover_text("Lower resolutions are lighter on the network and both computers");
+    ui.label("Scale").on_hover_text(
+        "Lower resolutions are lighter on the network and both computers. Remembered \
+         for each screen of this computer: the one oriel is on now has this scale.",
+    );
     let id = ui.make_persistent_id("resolution-scale");
     let mut v = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(scale);
     let slider = ui.add(
@@ -1187,13 +1462,15 @@ fn scale_row(ui: &mut Ui, scale: f32) -> Option<f32> {
     changed
 }
 
-fn save_resolution(rows: &mut Rows, host: &str, value: Resolution) {
+fn save_resolution(rows: &mut Rows, host: &str, screen: Option<&str>, value: Resolution) {
     let h = rows.config.host_mut(host);
     match value {
         Resolution::Host => h.resolution = None,
         Resolution::Client(scale) => {
             h.resolution = Some("client".into());
-            h.resolution_scale = Some(scale);
+            if scale != h.scale_on(screen) {
+                h.set_scale_on(screen, scale);
+            }
         }
         Resolution::Fixed(w, h2) => h.resolution = Some(format_resolution(Some((w, h2)))),
     }

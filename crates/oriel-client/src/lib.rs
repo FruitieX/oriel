@@ -34,14 +34,17 @@ pub mod launcher;
 mod nap;
 #[cfg(target_os = "macos")]
 mod rawmouse;
+mod reconnect;
 mod render;
 pub mod session;
 pub mod settings_ui;
 pub mod stats;
 pub mod theme;
+pub mod timeline;
 mod touch;
 #[cfg(windows)]
 mod tray;
+pub mod update;
 pub mod video;
 #[cfg(windows)]
 mod winkeys;
@@ -51,7 +54,13 @@ pub use app::{MouseMode, ViewerOptions};
 /// What this build is, for Settings → App.
 pub fn build_info() -> [(&'static str, String); 4] {
     [
-        ("Version", env!("CARGO_PKG_VERSION").to_string()),
+        (
+            "Version",
+            match update::build() {
+                Some(build) => format!("{} (build {build})", env!("CARGO_PKG_VERSION")),
+                None => env!("CARGO_PKG_VERSION").to_string(),
+            },
+        ),
         ("Commit", env!("ORIEL_GIT_SHA").to_string()),
         ("Built", env!("ORIEL_BUILD_DATE").to_string()),
         (

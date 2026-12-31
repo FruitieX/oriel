@@ -6,7 +6,7 @@
 //! - one unidirectional *input* stream opened by the client, carrying
 //!   [`InputEvent`]s in order (moves and clicks must not be reordered);
 //! - one unidirectional stream per encoded video frame, opened by the host,
-//!   starting with a [`FrameHeader`] followed by the bitstream;
+//!   starting with a [`FrameHeader`] followed by the bitstream and optional [fec] parity;
 //! - unreliable datagrams for state where only the latest value matters
 //!   ([`Datagram`]).
 //!
@@ -17,6 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod fec;
 pub mod hub;
 pub mod keys;
 
@@ -25,7 +26,7 @@ pub const ALPN: &[u8] = b"oriel/1";
 /// when it only checks whether the host is up.
 pub const PROBE_REASON: &[u8] = b"probe";
 
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 24;
 pub const DEFAULT_PORT: u16 = 48600;
 /// Upper bound for a single control/input message.
 pub const MAX_MESSAGE_LEN: usize = 32 * 1024 * 1024;
@@ -37,7 +38,7 @@ pub const MAIN_SURFACE: SurfaceId = 1;
 /// Surface ids run from 1 to this: the most displays one session streams.
 pub const MAX_SURFACES: u32 = 4;
 /// Hosts from this protocol version on stream several displays at once.
-pub const MULTI_SURFACE_PROTOCOL: u32 = 19;
+pub const MULTI_SURFACE_PROTOCOL: u32 = 24;
 
 /// What an added surface shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +128,9 @@ pub struct StreamSettings {
     /// Capture with Windows Graphics Capture rather than Desktop
     /// Duplication (Windows hosts): the cursor stays out of the picture.
     pub graphics_capture: bool,
+    /// Send no picture or sound: the session only carries input (and the
+    /// clipboard, controllers and microphone). Mouse input is relative.
+    pub input_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +243,16 @@ pub enum ClientMsg {
     /// How readily automatic bitrate takes delay and loss for congestion.
     SetRateSensitivity {
         sensitivity: RateSensitivity,
+    },
+    /// Have the host's own displays mirror the virtual monitor while one is
+    /// streamed (macOS hosts), so the desktop's windows are on it; sent
+    /// after `StartStream` (hosts start without).
+    SetMirror {
+        enabled: bool,
+    },
+    /// Keep one fewer spare frame in flight on a low-jitter link.
+    SetLowLatency {
+        enabled: bool,
     },
     /// Stream another display as well, as surface `id` (2 to
     /// [`MAX_SURFACES`]); an id in use switches to `source`. The stream
@@ -518,11 +532,14 @@ pub enum Datagram {
         seq: u32,
         state: GamepadState,
     },
-    /// Client → host, every 100 ms while video arrives: how it arrives,
+    /// Client → host, every 50 ms while video arrives: how it arrives,
     /// for automatic bitrate. One-way delays are when a frame's first bytes
-    /// reach the client minus the host's send time (`capture_us +
-    /// encode_us`); the clocks' offset cancels out of everything here.
+    /// reach the client minus the host's send time. Older hosts use
+    /// capture plus encode time. The clocks' offset cancels out.
     Delivery(DeliveryReport),
+    /// Client → host: cumulative UDP datagrams received by Quinn. Only
+    /// for diagnostics, since packets in flight skew a single sample.
+    ReceivedDatagrams(u64),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -531,10 +548,10 @@ pub struct DeliveryReport {
     /// 10 s, µs: a queue somewhere on the way here.
     pub queue_us: u32,
     /// How fast that delay grows (positive) or shrinks over the last
-    /// half second, µs per second. A queue filling up grows steadily;
+    /// quarter second, µs per second. A queue filling up grows steadily;
     /// jitter does not.
     pub trend_us_per_s: i32,
-    /// The rate frames arrived at over the last half second, kbit/s (0:
+    /// The rate frames arrived at over the last quarter second, kbit/s (0:
     /// too few frames). While frames queue, this is what the link carries.
     pub delivered_kbps: u32,
     /// Frames these figures rest on.
@@ -622,6 +639,22 @@ pub fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, ProtoError> 
     Ok(postcard::from_bytes(bytes)?)
 }
 
+/// Decode a [`ClientMsg`] from a client that may be older: fields added at
+/// the end of [`StreamSettings`] since are missing from its `StartStream`,
+/// and read as zero (off, none, empty) here rather than failing.
+pub fn decode_client_msg(bytes: &[u8]) -> Result<ClientMsg, ProtoError> {
+    match decode(bytes) {
+        Err(ProtoError::Decode(postcard::Error::DeserializeUnexpectedEnd))
+            if bytes.first() == Some(&START_STREAM_TAG) =>
+        {
+            let mut padded = bytes.to_vec();
+            padded.extend_from_slice(&[0; 64]);
+            decode(&padded)
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,12 +675,18 @@ mod tests {
             full_chroma: vec![Codec::Hevc],
             software_encode: false,
             graphics_capture: false,
+            input_only: false,
         });
         let bytes = encode_framed(&msg).unwrap();
         let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
         assert_eq!(len, bytes.len() - 4);
         let back: ClientMsg = decode(&bytes[4..]).unwrap();
         assert!(matches!(back, ClientMsg::StartStream(s) if s.max_fps == 120));
+        // An older client's settings end before the newest fields.
+        let older = &bytes[4..bytes.len() - 1];
+        assert!(decode::<ClientMsg>(older).is_err());
+        let back = decode_client_msg(older).unwrap();
+        assert!(matches!(back, ClientMsg::StartStream(s) if s.max_fps == 120 && !s.input_only));
         assert_eq!(encode(&msg).unwrap()[0], START_STREAM_TAG);
     }
 }

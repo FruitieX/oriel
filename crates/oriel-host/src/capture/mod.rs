@@ -139,6 +139,30 @@ pub fn virtual_display_available(source: SourceKind) -> bool {
     }
 }
 
+/// Whether streaming a virtual monitor means waiting for it: Windows takes
+/// a while to attach a new one, during which an existing display can be
+/// shown.
+pub fn virtual_display_is_slow(source: SourceKind) -> bool {
+    #[cfg(windows)]
+    return source == SourceKind::Auto && !sudovda::in_use();
+    #[cfg(not(windows))]
+    {
+        let _ = source;
+        false
+    }
+}
+
+/// Have the host's own displays mirror the virtual monitor (macOS), so the
+/// windows already open are on it. Elsewhere the virtual monitor extends
+/// the desktop.
+pub fn set_mirror(source: SourceKind, on: bool) {
+    #[cfg(target_os = "macos")]
+    if source == SourceKind::Auto {
+        macos::set_mirror(on);
+    }
+    let _ = (source, on);
+}
+
 /// A session's claim on the extra display's mode (see `claim_virtual`).
 /// Windows keeps one virtual monitor of each number for all sessions: the
 /// newest claim sets its mode, and dropping a claim gives it back to the one

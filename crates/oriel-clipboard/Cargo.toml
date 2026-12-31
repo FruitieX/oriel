@@ -3,6 +3,7 @@ name = "oriel-clipboard"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 png = "=0.18.1"

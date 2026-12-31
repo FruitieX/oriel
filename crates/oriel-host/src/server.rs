@@ -43,6 +43,74 @@ struct Host {
     /// `oriel_net::hub`), and when the list was last fetched on demand.
     hub_devices: Arc<Mutex<HashSet<Fingerprint>>>,
     hub_fetched: Mutex<Option<Instant>>,
+    inventory: InventoryCache,
+}
+
+/// What a host tells clients about itself when they connect. Looking it all
+/// up takes tens of milliseconds, sometimes more.
+#[derive(Clone)]
+struct Inventory {
+    displays: Vec<oriel_proto::DisplayInfo>,
+    codecs: Vec<Codec>,
+    audio_devices: Vec<oriel_proto::AudioDevice>,
+    virtual_display: bool,
+}
+
+impl Inventory {
+    fn look_up(source: SourceKind) -> Self {
+        Self {
+            displays: capture::list_displays(source),
+            codecs: oriel_media::available_codecs(),
+            audio_devices: match source {
+                SourceKind::Auto => oriel_audio::output_devices()
+                    .into_iter()
+                    .map(|d| oriel_proto::AudioDevice {
+                        id: d.id,
+                        name: d.name,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            },
+            virtual_display: capture::virtual_display_available(source),
+        }
+    }
+}
+
+/// An [`Inventory`] this old is looked up again when a client gets in
+/// touch, and one that old is not used any more. Clients with their start
+/// window open check on the host every 15 s, so it is fresh by the time
+/// they connect.
+const INVENTORY_REFRESH: Duration = Duration::from_secs(25);
+const INVENTORY_EXPIRES: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct InventoryCache {
+    latest: Mutex<Option<(Instant, Inventory)>>,
+    /// Held while looking it up.
+    busy: tokio::sync::Mutex<()>,
+}
+
+impl InventoryCache {
+    fn younger_than(&self, age: Duration) -> Option<Inventory> {
+        let latest = self.latest.lock();
+        let (at, inventory) = latest.as_ref()?;
+        (at.elapsed() < age).then(|| inventory.clone())
+    }
+
+    /// The inventory, at most `age` old.
+    async fn get(&self, source: SourceKind, age: Duration) -> Result<Inventory> {
+        if let Some(inventory) = self.younger_than(age) {
+            return Ok(inventory);
+        }
+        let _busy = self.busy.lock().await;
+        // Someone else may have looked it up meanwhile.
+        if let Some(inventory) = self.younger_than(age) {
+            return Ok(inventory);
+        }
+        let inventory = tokio::task::spawn_blocking(move || Inventory::look_up(source)).await?;
+        *self.latest.lock() = Some((Instant::now(), inventory.clone()));
+        Ok(inventory)
+    }
 }
 
 struct PairingState {
@@ -332,6 +400,7 @@ pub async fn run_with(paths: Paths, options: HostOptions, control: HostControl) 
         test: TestState::default(),
         hub_devices,
         hub_fetched: Mutex::new(None),
+        inventory: Default::default(),
     });
 
     while let Some(incoming) = endpoint.accept().await {
@@ -355,6 +424,20 @@ impl Host {
     async fn handle(self: Arc<Self>, conn: quinn::Connection) -> Result<()> {
         let remote = conn.remote_address();
         let client_fp = peer_fingerprint(&conn)?;
+        // It is probably about to be asked for. Only for known clients:
+        // anyone can get this far.
+        let trusted = TrustStore::load(&self.paths.trusted_clients())?;
+        let known = trusted.by_fingerprint(&client_fp).is_some()
+            || self.hub_devices.lock().contains(&client_fp);
+        if known {
+            let host = self.clone();
+            tokio::spawn(async move {
+                let _ = host
+                    .inventory
+                    .get(host.options.source, INVENTORY_REFRESH)
+                    .await;
+            });
+        }
         let (send, recv) = match tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
             .await
             .context("client did not open a control stream")?
@@ -388,8 +471,7 @@ impl Host {
             return self.pair(conn, ctl, name, client_fp).await;
         }
 
-        let trusted = TrustStore::load(&self.paths.trusted_clients())?;
-        if trusted.by_fingerprint(&client_fp).is_none() && !self.hub_trusts(&client_fp).await {
+        if !known && !self.hub_trusts(&client_fp).await {
             return reject(
                 &conn,
                 &mut ctl,
@@ -397,22 +479,18 @@ impl Host {
             )
             .await;
         }
+        let inventory = self
+            .inventory
+            .get(self.options.source, INVENTORY_EXPIRES)
+            .await?;
+        let has_display = !inventory.displays.is_empty();
         ctl.send(&HostMsg::Welcome {
             protocol: PROTOCOL_VERSION,
             name: self.options.name.clone(),
-            displays: capture::list_displays(self.options.source),
-            codecs: oriel_media::available_codecs(),
-            audio_devices: match self.options.source {
-                capture::SourceKind::Auto => oriel_audio::output_devices()
-                    .into_iter()
-                    .map(|d| oriel_proto::AudioDevice {
-                        id: d.id,
-                        name: d.name,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            },
-            virtual_display: capture::virtual_display_available(self.options.source),
+            displays: inventory.displays,
+            codecs: inventory.codecs,
+            audio_devices: inventory.audio_devices,
+            virtual_display: inventory.virtual_display,
         })
         .await?;
         ctl.send(&HostMsg::Platform {
@@ -434,6 +512,7 @@ impl Host {
             conn.clone(),
             ctl,
             protocol,
+            has_display,
             self.options.clone(),
             self.test.clone(),
             self.status.clone(),

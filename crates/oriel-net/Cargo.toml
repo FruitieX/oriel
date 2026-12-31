@@ -3,6 +3,7 @@ name = "oriel-net"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 oriel-proto.workspace = true
@@ -13,6 +14,7 @@ postcard.workspace = true
 toml.workspace = true
 tokio.workspace = true
 quinn.workspace = true
+socket2 = "=0.6.7"
 rustls.workspace = true
 rcgen.workspace = true
 sha2.workspace = true
@@ -22,6 +24,6 @@ rand.workspace = true
 tracing.workspace = true
 directories.workspace = true
 hex.workspace = true
-ureq = { version = "=3.5.2", features = ["json"] }
-serde_json = "=1.0.154"
-if-addrs = "=0.15.0"
+ureq = { version = "=3.6.1", features = ["json"] }
+serde_json = "=1.0.158"
+if-addrs = "=0.16.0"

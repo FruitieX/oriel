@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # macOS package: a release build as dist/oriel.app (with the icon, the
-# FFmpeg libraries from the Nix store and their licenses inside, ad-hoc
-# signed) and a ZIP of it. Run inside `nix develop`. Drag the app to
+# FFmpeg libraries from the Nix store and their licenses inside, signed
+# ad hoc or with ORIEL_CODESIGN_IDENTITY) and a ZIP of it. Run inside `nix develop`. Drag the app to
 # /Applications to install.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -132,8 +132,18 @@ if [ -n "${ORIEL_PYROWAVE_LIB:-}" ]; then libraries+=("$ORIEL_PYROWAVE_LIB"); fi
 ./scripts/rust-notices.sh oriel "$licenses/THIRD-PARTY-NOTICES-RUST.txt" "$(rustc -vV | sed -n 's/^host: //p')"
 
 # Ad-hoc signature: runs on this Mac (and others after "Open" once); not
-# notarized.
-codesign --force --sign - "$contents"/Frameworks/* "$contents"/MacOS/*.dylib "$app" 2>&1 |
+# notarized. macOS ties the Screen Recording and Accessibility permissions
+# to an ad-hoc signature's hash, so every build has to be allowed again;
+# with ORIEL_CODESIGN_IDENTITY (a code-signing certificate in the keychain,
+# self-signed will do; one named "oriel local signing" is used by default)
+# they stay with that certificate.
+identity=${ORIEL_CODESIGN_IDENTITY:-}
+if [ -z "$identity" ] &&
+  security find-identity -p codesigning 2>/dev/null | grep -q '"oriel local signing"'; then
+  identity="oriel local signing"
+fi
+codesign --force --sign "${identity:--}" \
+  "$contents"/Frameworks/* "$contents"/MacOS/*.dylib "$app" 2>&1 |
   { grep -v 'replacing existing signature' || true; } >&2
 
 zip="dist/oriel-$version-macos-$(uname -m).zip"

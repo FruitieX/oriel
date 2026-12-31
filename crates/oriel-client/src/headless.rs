@@ -19,9 +19,18 @@ pub async fn run(
     target: &str,
     settings: StreamSettings,
     hardware: bool,
+    mut prefs: crate::config::Effective,
     duration: Duration,
 ) -> Result<()> {
-    let connected = connection::connect(paths, target).await?;
+    let input_only = settings.input_only;
+    let connected = connection::connect(
+        paths,
+        target,
+        Some(settings.clone()),
+        crate::timeline::Timeline::start(),
+    )
+    .await?;
+    let timeline = connected.timeline;
     println!(
         "connected to {} ({} displays)",
         connected.host_name,
@@ -40,6 +49,8 @@ pub async fn run(
         connected.ctl,
         session::SessionOptions {
             settings,
+            started: connected.started,
+            interop: Default::default(),
             hardware_decode: hardware,
             playback_device: None,
             gamepads: false,
@@ -75,6 +86,16 @@ pub async fn run(
             added.push((id, s.add_surface(id, source), 0u64));
         }
     }
+    if let Ok(value) = std::env::var("ORIEL_HEADLESS_SMOOTHING") {
+        prefs.smoothing = value;
+    }
+    s.frames.0.lock().set_smoothing(prefs.playout());
+    if prefs.low_latency {
+        s.send(oriel_proto::ClientMsg::SetLowLatency { enabled: true });
+    }
+    let mut last_shown = None;
+    let mut gaps = Vec::new();
+    let mut delays = Vec::new();
     let start = Instant::now();
     let mut frames = 0u64;
     let mut last_report = Instant::now();
@@ -106,10 +127,15 @@ pub async fn run(
     let mut latency_ms = 0f32;
     let trace_frames = std::env::var_os("ORIEL_DEBUG_FRAMES").is_some();
     while start.elapsed() < duration {
-        let ev = match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+        let wait = s
+            .frames
+            .next_due()
+            .map(|t| t.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_millis(100));
+        let ev = match tokio::time::timeout(wait, rx.recv()).await {
             Ok(Some(ev)) => Some(ev),
             Ok(None) => break,
-            Err(_) => None,
+            Err(_) => Some(UiEvent::FrameReady),
         };
         for (_, surface, count) in &mut added {
             if surface.frames.take(Instant::now()).is_some() {
@@ -127,6 +153,24 @@ pub async fn run(
             Some(UiEvent::FrameReady) => {
                 if let Some(ready) = s.frames.take(Instant::now()) {
                     frames += 1;
+                    timeline.mark_at("received", ready.received);
+                    timeline.mark_at("decoded", ready.decoded);
+                    if let Some(took) = timeline.finish() {
+                        println!("first picture after {} ms", took.as_millis());
+                        // ORIEL_HEADLESS_MAX_START_MS: fail when it took
+                        // longer (scripts/test-connect.sh).
+                        if let Some(max) = std::env::var("ORIEL_HEADLESS_MAX_START_MS")
+                            .ok()
+                            .and_then(|v| v.parse::<u128>().ok())
+                            && took.as_millis() > max
+                        {
+                            bail!("the first picture took longer than {max} ms");
+                        }
+                    }
+                    let now = Instant::now();
+                    if let Some(prev) = last_shown.replace(now) {
+                        gaps.push(now.duration_since(prev).as_micros() as u64);
+                    }
                     // Debugging aid: ORIEL_DEBUG_FRAMES=1 prints each
                     // frame's size and mean brightness (black frames).
                     if trace_frames && let crate::decode::Picture::Cpu(f) = &ready.picture {
@@ -144,11 +188,15 @@ pub async fn run(
                         .lock()
                         .since_capture(ready.header.capture_us, Instant::now())
                     {
+                        delays.push(l.as_micros() as u64);
                         latency_ms = latency_ms * 0.9 + l.as_secs_f32() * 1000.0 * 0.1;
                     }
                 }
             }
-            Some(UiEvent::Host(HostMsg::SurfaceStarted(info))) => println!("surface: {info:?}"),
+            Some(UiEvent::Host(HostMsg::SurfaceStarted(info))) => {
+                timeline.mark("surface");
+                println!("surface: {info:?}");
+            }
             Some(UiEvent::Host(HostMsg::SurfaceEnded { id })) => println!("surface {id} ended"),
             Some(UiEvent::Host(HostMsg::Notice { text })) => println!("host: {text}"),
             Some(UiEvent::Host(HostMsg::Health(h))) => println!(
@@ -220,18 +268,26 @@ pub async fn run(
         }
         if !still {
             wiggle += 1;
-            s.input(InputEvent::MouseMove {
-                // Over every surface in turn.
-                surface: 1 + (wiggle as u32 / 100) % (1 + added.len() as u32),
-                x: 400 + (wiggle % 200),
-                y: 300,
+            // Input only: no picture to point into, so relative motion.
+            s.input(if input_only {
+                InputEvent::MouseMotion {
+                    dx: if wiggle % 40 < 20 { 5 } else { -5 },
+                    dy: 0,
+                }
+            } else {
+                InputEvent::MouseMove {
+                    // Over every surface in turn.
+                    surface: 1 + (wiggle as u32 / 100) % (1 + added.len() as u32),
+                    x: 400 + (wiggle % 200),
+                    y: 300,
+                }
             });
         }
         if last_report.elapsed() >= Duration::from_secs(1) {
             let summary = s.stats.lock().summary();
             let st = s.stats.lock();
             println!(
-                "{} {}x{} via {}: {:.0} fps, {:.1} Mbit/s, encode {:.2} ms, decode {:.2} ms, rtt {:.2} ms, capture→decoded {:.2} ms, presented {frames}",
+                "{} {}x{} via {}: {:.0} fps, {:.1} Mbit/s, encode {:.2} ms, decode {:.2} ms, rtt {:.2} ms, capture→presented {:.2} ms, presented {frames}",
                 st.codec,
                 st.resolution.0,
                 st.resolution.1,
@@ -243,6 +299,21 @@ pub async fn run(
                 s.rtt().as_secs_f32() * 1000.0,
                 latency_ms
             );
+            gaps.sort_unstable();
+            delays.sort_unstable();
+            let ms = |v: &[u64], pct: usize| {
+                v.get(v.len() * pct / 100).copied().unwrap_or(0) as f64 / 1000.0
+            };
+            println!(
+                "presentation gaps p95 {:.1} ms p99 {:.1} ms, over 50 ms {}, latency p95 {:.1} ms, repaired {} total",
+                ms(&gaps, 95),
+                ms(&gaps, 99),
+                gaps.iter().filter(|&&gap| gap > 50_000).count(),
+                ms(&delays, 95),
+                st.repaired
+            );
+            gaps.clear();
+            delays.clear();
             if let Some(a) = s.audio_stats() {
                 println!(
                     "audio: buffered {:.1} ms, lost {}, underruns {}",
@@ -266,8 +337,10 @@ pub async fn run(
     }
     s.close();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    if frames == 0 {
-        bail!("no frames were decoded");
+    match (input_only, frames) {
+        (false, 0) => bail!("no frames were decoded"),
+        (true, 1..) => bail!("the host sent {frames} frames to an input-only session"),
+        _ => {}
     }
     if let Some((id, ..)) = added.iter().find(|(_, _, count)| *count == 0) {
         bail!("no frames were decoded on surface {id}");

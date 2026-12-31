@@ -126,12 +126,19 @@ enum Command {
         /// PyroWave bitrate in kbit/s.
         #[arg(long)]
         pyrowave_bitrate: Option<u32>,
+        /// Bypass smoothing and prefer immediate presentation on fast links.
+        #[arg(long)]
+        low_latency: bool,
         /// Decode on the CPU.
         #[arg(long)]
         software_decode: bool,
         /// Do not stream sound.
         #[arg(long)]
         no_audio: bool,
+        /// Send only keyboard, mouse and controllers: no picture or sound
+        /// (for a computer whose own screen is in view).
+        #[arg(long)]
+        input_only: bool,
         /// Display to stream (see `oriel info` on the host); default primary.
         #[arg(long)]
         display: Option<u32>,
@@ -405,8 +412,10 @@ fn run() -> Result<()> {
             bitrate,
             codec,
             pyrowave_bitrate,
+            low_latency,
             software_decode,
             no_audio,
+            input_only,
             display,
             fullscreen,
             mouse,
@@ -418,7 +427,8 @@ fn run() -> Result<()> {
         } => {
             let mut file = oriel_client::config::ClientConfig::load(&paths)?;
             // Flags override this host's settings for this run only.
-            let flags = !codec.is_empty()
+            let flags = low_latency
+                || !codec.is_empty()
                 || bitrate.is_some()
                 || fps.is_some()
                 || pyrowave_bitrate.is_some()
@@ -426,9 +436,13 @@ fn run() -> Result<()> {
                 || stats
                 || mouse.is_some()
                 || no_audio
+                || input_only
                 || menu_shortcut.is_some();
             {
                 let h = file.host_mut(&host);
+                if low_latency {
+                    h.low_latency = Some(true);
+                }
                 if let Some(first) = codec.first() {
                     let auto = codec.iter().any(|c| matches!(c, CodecArg::Auto));
                     h.codec = Some(
@@ -459,6 +473,9 @@ fn run() -> Result<()> {
                 }
                 if no_audio {
                     h.audio = Some(false);
+                }
+                if input_only {
+                    h.input_only = Some(true);
                 }
                 if let Some(m) = mouse {
                     h.mouse = Some(
@@ -494,6 +511,7 @@ fn run() -> Result<()> {
                     &host,
                     options.settings,
                     options.hardware_decode,
+                    options.config.effective(Some(&host)),
                     Duration::from_secs(secs),
                 ));
             }

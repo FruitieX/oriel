@@ -16,6 +16,7 @@ use oriel_client::{
     connection::{self, Reach},
     decode::FrameSlot,
     session::{self, Session, UiEvent},
+    timeline::Timeline,
     video::VideoPainter,
 };
 use oriel_net::{Paths, TrustStore};
@@ -56,7 +57,7 @@ enum Msg {
     ConnectFailed(String, String),
     Paired(String),
     PairFailed(String),
-    Reach(Vec<(String, Option<Reach>)>),
+    Reach(String, Reach),
     Session(u64, UiEvent),
 }
 
@@ -309,9 +310,11 @@ impl App {
         let (paths, tx) = (self.paths.clone(), self.tx.clone());
         self.rt.spawn(async move {
             let known = TrustStore::load(&paths.known_hosts()).unwrap_or_default();
-            if let Ok(reach) = connection::probe(&paths, &known.peers).await {
-                let names = known.peers.into_iter().map(|p| p.name);
-                let _ = tx.send(Msg::Reach(names.zip(reach.into_iter().map(Some)).collect()));
+            let found = move |name: &str, reach| {
+                let _ = tx.send(Msg::Reach(name.to_string(), reach));
+            };
+            if let Err(e) = connection::probe(&paths, &known.peers, found).await {
+                tracing::debug!("cannot look for the computers: {e:#}");
             }
         });
     }
@@ -337,7 +340,7 @@ impl App {
         self.connecting = Some(host.clone());
         let (paths, tx) = (self.paths.clone(), self.tx.clone());
         self.rt.spawn(async move {
-            let msg = match connection::connect(&paths, &host).await {
+            let msg = match connection::connect(&paths, &host, None, Timeline::start()).await {
                 Ok(c) => Msg::Connected(host, Box::new(c)),
                 Err(e) => Msg::ConnectFailed(host, format!("{e:#}")),
             };
@@ -363,6 +366,8 @@ impl App {
         let effective = config.effective(Some(&host));
         let options = ViewerOptions::from_config(&host, config, None);
         let mut settings = options.settings;
+        // There is nothing but the picture here.
+        settings.input_only = false;
         let several = c.host_protocol >= MULTI_SURFACE_PROTOCOL;
         let mut monitors = self.config.monitors(&host);
         if !several {
@@ -403,6 +408,8 @@ impl App {
             c.ctl,
             session::SessionOptions {
                 settings,
+                started: false,
+                interop: self.interop.clone(),
                 hardware_decode: options.hardware_decode,
                 playback_device: effective.playback_device.clone(),
                 // The headset's own controllers would be one.
@@ -412,13 +419,15 @@ impl App {
             },
             sink,
         );
-        *session.interop.lock() = self.interop.lock().clone();
         session.send(ClientMsg::SetAutoBitrate {
             enabled: effective.auto_bitrate,
         });
         session.send(ClientMsg::SetRateSensitivity {
             sensitivity: oriel_client::config::rate_sensitivity(&effective.rate_sensitivity),
         });
+        if effective.low_latency {
+            session.send(ClientMsg::SetLowLatency { enabled: true });
+        }
         if effective.audio_kbps != 128 {
             session.send(ClientMsg::SetAudioBitrate {
                 kbps: effective.audio_kbps,
@@ -598,8 +607,10 @@ impl App {
                     self.pairing = false;
                     self.status = Some(format!("Pairing failed: {e}"));
                 }
-                Msg::Reach(hosts) => {
-                    self.hosts = hosts;
+                Msg::Reach(name, reach) => {
+                    if let Some((_, r)) = self.hosts.iter_mut().find(|(n, _)| *n == name) {
+                        *r = Some(reach);
+                    }
                 }
                 Msg::Session(number, event) => {
                     if self.connection.as_ref().is_some_and(|c| c.number == number) {

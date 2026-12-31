@@ -402,6 +402,14 @@ const STALE: Duration = Duration::from_millis(250);
 /// A decoder with what it was opened for: codec, size, 4:4:4, hardware.
 type Opened = (VideoDecoder, Codec, (u32, u32), bool, bool);
 
+/// Asks the host for a keyframe of `surface`.
+pub fn keyframe_request(surface: SurfaceId) -> ClientMsg {
+    match surface {
+        MAIN_SURFACE => ClientMsg::RequestKeyframe,
+        id => ClientMsg::RequestSurfaceKeyframe { id },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
     surface: SurfaceId,
@@ -451,10 +459,7 @@ pub fn spawn(
                 codec == Codec::PyroWave && interop.lock().is_some()
             };
             let request_keyframe = || {
-                let _ = ctl.send(match surface {
-                    MAIN_SURFACE => ClientMsg::RequestKeyframe,
-                    id => ClientMsg::RequestSurfaceKeyframe { id },
-                });
+                let _ = ctl.send(keyframe_request(surface));
             };
             let mut need_keyframe = false;
             let mut last_request = Instant::now() - Duration::from_secs(1);

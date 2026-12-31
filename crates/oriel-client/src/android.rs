@@ -1,14 +1,15 @@
 //! Android glue: the activity handle (set once by the app's
 //! `android_main`), and what the Java side of the activity
-//! (`android/java/.../OrielActivity.java`) provides: soft keyboard text,
-//! window insets and the clipboard.
+//! (`android/app/src/main/kotlin/.../OrielActivity.kt`) provides: input,
+//! soft keyboard text, window insets and the clipboard.
 
 use std::{
     path::PathBuf,
     sync::{
         OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -17,7 +18,15 @@ use jni::{
     objects::{JObject, JString, JValue},
 };
 use parking_lot::Mutex;
-use winit::{event_loop::EventLoopProxy, platform::android::activity::AndroidApp};
+use winit::{
+    dpi::PhysicalPosition,
+    event::{
+        DeviceId, ElementState, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent,
+    },
+    event_loop::EventLoopProxy,
+    keyboard::ModifiersState,
+    platform::android::activity::AndroidApp,
+};
 
 use crate::session::UiEvent;
 
@@ -250,18 +259,361 @@ pub(crate) fn set_clipboard_text(text: &str) {
     });
 }
 
-/// The USB HID usage of an Android key code, for keys a soft keyboard
-/// sends as keys.
+/// Input from the activity (`InputForwarder.kt`), in order.
+#[derive(Debug, Clone)]
+pub enum Input {
+    /// A finger, and when it happened.
+    Touch(Touch, Instant),
+    /// The mouse, as winit would report it.
+    Window(WindowEvent),
+    /// Mouse motion while the pointer is captured.
+    Motion(f64, f64),
+    Key(HardwareKey),
+    /// The user allowed (or refused) the microphone.
+    Microphone(bool),
+}
+
+/// A key of a physical keyboard.
+#[derive(Debug, Clone, Copy)]
+pub struct HardwareKey {
+    /// USB HID usage.
+    pub usage: u16,
+    pub down: bool,
+    pub repeat: bool,
+    pub modifiers: ModifiersState,
+    /// What it types.
+    pub text: Option<char>,
+}
+
+impl HardwareKey {
+    /// Tell egui about it.
+    pub(crate) fn feed_egui(&self, raw: &mut egui::RawInput) {
+        let m = self.modifiers;
+        let modifiers = egui::Modifiers {
+            alt: m.alt_key(),
+            ctrl: m.control_key(),
+            shift: m.shift_key(),
+            mac_cmd: false,
+            command: m.control_key(),
+        };
+        raw.events.push(egui::Event::ModifiersChanged(modifiers));
+        let key = crate::keymap::egui_key(self.usage);
+        if self.down && modifiers.command_only() {
+            match key {
+                Some(egui::Key::C) => return raw.events.push(egui::Event::Copy),
+                Some(egui::Key::X) => return raw.events.push(egui::Event::Cut),
+                Some(egui::Key::V) => {
+                    if let Some(text) = clipboard_text() {
+                        raw.events.push(egui::Event::Paste(text));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Some(key) = key {
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: self.down,
+                repeat: self.repeat,
+                modifiers,
+            });
+        }
+        if let Some(c) = self.text
+            && self.down
+            && !c.is_control()
+            && !(m.control_key() || m.alt_key() && c.is_ascii() || m.super_key())
+        {
+            raw.events.push(egui::Event::Text(c.to_string()));
+        }
+    }
+}
+
+fn send(input: Input) {
+    if let Some(p) = &*PROXY.lock() {
+        let _ = p.send_event(UiEvent::Input(input));
+    }
+}
+
+pub fn touch(phase: i32, id: i32, (x, y): (f32, f32), age_ms: i32) {
+    let now = Instant::now();
+    let at = now
+        .checked_sub(Duration::from_millis(age_ms.clamp(0, 5000) as u64))
+        .unwrap_or(now);
+    send(Input::Touch(
+        Touch {
+            device_id: DeviceId::dummy(),
+            phase: match phase {
+                0 => TouchPhase::Started,
+                1 => TouchPhase::Moved,
+                2 => TouchPhase::Ended,
+                _ => TouchPhase::Cancelled,
+            },
+            location: PhysicalPosition::new(x.into(), y.into()),
+            force: None,
+            id: id as u64,
+        },
+        at,
+    ));
+}
+
+/// The mouse buttons last reported as held (`MotionEvent.BUTTON_*`).
+static BUTTONS: AtomicI32 = AtomicI32::new(0);
+
+fn mouse_buttons(buttons: i32) {
+    let changed = BUTTONS.swap(buttons, Ordering::Relaxed) ^ buttons;
+    for (bit, button) in [
+        (1, MouseButton::Left),
+        (2, MouseButton::Right),
+        (4, MouseButton::Middle),
+        (8, MouseButton::Back),
+        (16, MouseButton::Forward),
+    ] {
+        if changed & bit != 0 {
+            send(Input::Window(WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state: if buttons & bit != 0 {
+                    ElementState::Pressed
+                } else {
+                    ElementState::Released
+                },
+                button,
+            }));
+        }
+    }
+}
+
+/// A press of the mouse's back button.
+pub(crate) fn is_mouse_back(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            button: MouseButton::Back,
+            ..
+        }
+    )
+}
+
+pub fn mouse((x, y): (f32, f32), buttons: i32) {
+    send(Input::Window(WindowEvent::CursorMoved {
+        device_id: DeviceId::dummy(),
+        position: PhysicalPosition::new(x.into(), y.into()),
+    }));
+    mouse_buttons(buttons);
+}
+
+/// One button, on its own.
+pub fn mouse_button(button: i32, down: bool) {
+    let held = BUTTONS.load(Ordering::Relaxed);
+    mouse_buttons(if down { held | button } else { held & !button });
+}
+
+pub fn mouse_left() {
+    send(Input::Window(WindowEvent::CursorLeft {
+        device_id: DeviceId::dummy(),
+    }));
+}
+
+pub fn mouse_motion((dx, dy): (f32, f32), buttons: i32) {
+    if dx != 0.0 || dy != 0.0 {
+        send(Input::Motion(dx.into(), dy.into()));
+    }
+    mouse_buttons(buttons);
+}
+
+fn wheel_event(delta: MouseScrollDelta) {
+    send(Input::Window(WindowEvent::MouseWheel {
+        device_id: DeviceId::dummy(),
+        delta,
+        phase: TouchPhase::Moved,
+    }));
+}
+
+pub fn wheel(x: f32, y: f32) {
+    // Android's right is winit's left.
+    wheel_event(MouseScrollDelta::LineDelta(-x, y));
+}
+
+pub fn scroll(dx: f32, dy: f32) {
+    wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+        dx.into(),
+        dy.into(),
+    )));
+}
+
+/// Whether it is a key hosts know.
+pub fn hardware_key(
+    scan_code: i32,
+    key_code: i32,
+    down: bool,
+    repeat: bool,
+    meta: i32,
+    char: i32,
+) -> bool {
+    // The scan code names the key whatever the phone's keyboard layout;
+    // made-up events have none.
+    let usage = crate::keymap::evdev_usage(scan_code).or_else(|| hid_usage(key_code));
+    let Some(usage) = usage else {
+        return false;
+    };
+    let mut modifiers = ModifiersState::empty();
+    modifiers.set(ModifiersState::SHIFT, meta & 0x1 != 0);
+    modifiers.set(ModifiersState::ALT, meta & 0x2 != 0);
+    modifiers.set(ModifiersState::CONTROL, meta & 0x1000 != 0);
+    modifiers.set(ModifiersState::SUPER, meta & 0x1_0000 != 0);
+    send(Input::Key(HardwareKey {
+        usage,
+        down,
+        repeat,
+        modifiers,
+        text: u32::try_from(char)
+            .ok()
+            .filter(|c| *c != 0)
+            .and_then(char::from_u32),
+    }));
+    true
+}
+
+pub fn gamepad_key(device: i32, key_code: i32, down: bool) {
+    crate::gamepad::update(device, |pad| pad.key(key_code, down));
+}
+
+pub fn gamepad_axes(device: i32, axes: [f32; 8]) {
+    crate::gamepad::update(device, |pad| pad.axes = axes);
+}
+
+pub fn gamepad_removed(device: i32) {
+    crate::gamepad::remove(device);
+}
+
+pub(crate) fn rumble(device: i32, strong: u16, weak: u16) {
+    with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("rumble"),
+            jni_sig!("(III)V"),
+            &[
+                JValue::Int(device),
+                JValue::Int(strong.into()),
+                JValue::Int(weak.into()),
+            ],
+        )
+        .map(|_| ())
+    });
+}
+
+/// A short buzz.
+pub(crate) fn haptic() {
+    with_activity(|env, activity| {
+        env.call_method(activity, jni_str!("haptic"), jni_sig!("()V"), &[])
+            .map(|_| ())
+    });
+}
+
+pub(crate) fn capture_pointer(on: bool) {
+    with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("capturePointer"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(on)],
+        )
+        .map(|_| ())
+    });
+}
+
+/// What a mouse's pointer looks like.
+pub(crate) enum Pointer<'a> {
+    System,
+    Hidden,
+    Shape(&'a oriel_proto::CursorShape),
+}
+
+pub(crate) fn set_pointer(pointer: Pointer) {
+    with_activity(|env, activity| {
+        let (image, w, h, x, y) = match &pointer {
+            Pointer::Shape(s) => (
+                JObject::from(env.byte_array_from_slice(&s.rgba)?),
+                s.width as i32,
+                s.height as i32,
+                s.hotspot_x as i32,
+                s.hotspot_y as i32,
+            ),
+            _ => (JObject::null(), 0, 0, 0, 0),
+        };
+        env.call_method(
+            activity,
+            jni_str!("setPointer"),
+            jni_sig!("(Z[BIIII)V"),
+            &[
+                JValue::Bool(matches!(pointer, Pointer::Hidden)),
+                JValue::Object(&image),
+                JValue::Int(w),
+                JValue::Int(h),
+                JValue::Int(x),
+                JValue::Int(y),
+            ],
+        )
+        .map(|_| ())
+    });
+}
+
+pub fn microphone_answer(granted: bool) {
+    send(Input::Microphone(granted));
+}
+
+/// The microphone may be used. If not, ask; `Input::Microphone` follows.
+pub(crate) fn microphone_allowed() -> bool {
+    let allowed = with_activity(|env, activity| {
+        env.call_method(activity, jni_str!("hasMicrophone"), jni_sig!("()Z"), &[])?
+            .z()
+    })
+    .unwrap_or(false);
+    if !allowed {
+        with_activity(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("requestMicrophone"),
+                jni_sig!("()V"),
+                &[],
+            )
+            .map(|_| ())
+        });
+    }
+    allowed
+}
+
+/// The USB HID usage of an Android key code, for keys without a scan code
+/// (a soft keyboard's).
 pub(crate) fn hid_usage(code: i32) -> Option<u16> {
     Some(match code {
         29..=54 => 0x04 + (code - 29) as u16,    // A..Z
         8..=16 => 0x1E + (code - 8) as u16,      // 1..9
         7 => 0x27,                               // 0
-        66 | 160 => 0x28,                        // Enter, numpad Enter
+        66 => 0x28,                              // Enter
+        160 => 0x58,                             // Numpad Enter
         111 => 0x29,                             // Escape
         67 => 0x2A,                              // Backspace (KEYCODE_DEL)
         61 => 0x2B,                              // Tab
         62 => 0x2C,                              // Space
+        69 => 0x2D,                              // Minus
+        70 => 0x2E,                              // Equals
+        71 => 0x2F,                              // Left bracket
+        72 => 0x30,                              // Right bracket
+        73 => 0x31,                              // Backslash
+        74 => 0x33,                              // Semicolon
+        75 => 0x34,                              // Apostrophe
+        68 => 0x35,                              // Grave
+        55 => 0x36,                              // Comma
+        56 => 0x37,                              // Period
+        76 => 0x38,                              // Slash
+        115 => 0x39,                             // Caps lock
+        120 => 0x46,                             // Print screen
+        116 => 0x47,                             // Scroll lock
+        121 => 0x48,                             // Pause
+        124 => 0x49,                             // Insert
         112 => 0x4C,                             // Delete (KEYCODE_FORWARD_DEL)
         122 => 0x4A,                             // Home
         92 => 0x4B,                              // Page up
@@ -271,7 +623,16 @@ pub(crate) fn hid_usage(code: i32) -> Option<u16> {
         21 => 0x50,                              // Left
         20 => 0x51,                              // Down
         19 => 0x52,                              // Up
+        82 => 0x65,                              // Menu
         131..=142 => 0x3A + (code - 131) as u16, // F1..F12
+        113 => 0xE0,                             // Ctrl
+        59 => 0xE1,                              // Shift
+        57 => 0xE2,                              // Alt
+        117 => 0xE3,                             // Meta
+        114 => 0xE4,                             // Right Ctrl
+        60 => 0xE5,                              // Right Shift
+        58 => 0xE6,                              // Right Alt
+        118 => 0xE7,                             // Right Meta
         _ => return None,
     })
 }

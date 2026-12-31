@@ -13,11 +13,15 @@ use rustls::{
 use crate::{Fingerprint, Identity};
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 fn transport_config() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
+    // Let netem apply loss to individual packets instead of GSO batches.
+    if std::env::var_os("ORIEL_DEBUG_NO_GSO").is_some() {
+        t.enable_segmentation_offload(false);
+    }
     // One stream per video frame; allow plenty in flight.
     t.max_concurrent_uni_streams(1024u32.into());
     t.max_concurrent_bidi_streams(16u32.into());
@@ -132,16 +136,47 @@ pub fn server_endpoint(identity: &Identity, listen: SocketAddr) -> Result<quinn:
     tls.max_early_data_size = 0;
     let crypto = QuicServerConfig::try_from(tls)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    config.transport_config(Arc::new(transport_config()));
+    // Video is paced by decode acknowledgements. Estimate available
+    // bandwidth from delivery rather than shrinking the transport
+    // window on every isolated radio loss.
+    let mut transport = transport_config();
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    config.transport_config(Arc::new(transport));
     quinn::Endpoint::server(config, listen).with_context(|| format!("listen on {listen}"))
 }
 
+// A single video frame can arrive as a burst while the receiver is
+// descheduled. Quinn's stream windows only apply after reading the socket.
+// Keep larger system defaults and tolerate platforms with a lower limit.
+fn tune_receiver(socket: &std::net::UdpSocket) {
+    let socket = socket2::SockRef::from(socket);
+    let Ok(initial) = socket.recv_buffer_size() else {
+        return;
+    };
+    for kib in [2048, 1024, 512, 256, 128] {
+        let bytes = kib * 1024;
+        if initial >= bytes || socket.set_recv_buffer_size(bytes).is_ok() {
+            break;
+        }
+    }
+    tracing::info!(initial, actual = ?socket.recv_buffer_size().ok(), "video UDP receive buffer (bytes)");
+}
+
+fn client_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
 pub fn client_endpoint(identity: &Identity) -> Result<quinn::Endpoint> {
-    let mut endpoint = quinn::Endpoint::client((std::net::Ipv6Addr::UNSPECIFIED, 0).into())
-        .or_else(|_| quinn::Endpoint::client((std::net::Ipv4Addr::UNSPECIFIED, 0).into()))
+    let socket = client_socket((std::net::Ipv6Addr::UNSPECIFIED, 0).into())
+        .or_else(|_| client_socket((std::net::Ipv4Addr::UNSPECIFIED, 0).into()))
         .context("bind client socket")?;
-    endpoint.set_default_client_config(client_config(identity)?);
-    Ok(endpoint)
+    client_endpoint_on(identity, socket)
 }
 
 /// A client endpoint on a socket already in use (a relayed connection
@@ -150,6 +185,7 @@ pub fn client_endpoint_on(
     identity: &Identity,
     socket: std::net::UdpSocket,
 ) -> Result<quinn::Endpoint> {
+    tune_receiver(&socket);
     socket.set_nonblocking(true)?;
     let mut endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -184,4 +220,20 @@ pub fn peer_fingerprint(conn: &quinn::Connection) -> Result<Fingerprint> {
         .map_err(|_| anyhow::anyhow!("unexpected peer identity type"))?;
     let cert = certs.first().context("peer presented no certificate")?;
     Ok(Fingerprint::of(cert))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_socket_keeps_its_address_and_receive_capacity() {
+        let socket = client_socket(([127, 0, 0, 1], 0).into()).unwrap();
+        let address = socket.local_addr().unwrap();
+        let sock = socket2::SockRef::from(&socket);
+        let before = sock.recv_buffer_size().unwrap();
+        tune_receiver(&socket);
+        assert!(sock.recv_buffer_size().unwrap() >= before);
+        assert_eq!(socket.local_addr().unwrap(), address);
+    }
 }

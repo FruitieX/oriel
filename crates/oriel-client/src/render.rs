@@ -22,6 +22,7 @@ pub struct Renderer {
     pub queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,
+    present_modes: Vec<wgpu::PresentMode>,
     pub video: VideoPainter,
     #[cfg(zero_copy)]
     pub interop: Option<std::sync::Arc<crate::interop::VkInterop>>,
@@ -31,8 +32,21 @@ pub struct Renderer {
     pub screenshot: Option<std::path::PathBuf>,
 }
 
+fn presentation(modes: &[wgpu::PresentMode], low_latency: bool) -> wgpu::PresentMode {
+    use wgpu::PresentMode::{Fifo, Immediate, Mailbox};
+    let order = if low_latency {
+        [Immediate, Mailbox]
+    } else {
+        [Mailbox, Immediate]
+    };
+    order
+        .into_iter()
+        .find(|mode| modes.contains(mode))
+        .unwrap_or(Fifo)
+}
+
 impl Renderer {
-    pub fn new(window: Arc<Window>) -> Result<Self> {
+    pub fn new(window: Arc<Window>, low_latency: bool) -> Result<Self> {
         // Prefer Vulkan (zero-copy PyroWave needs it), then anything.
         let mut found = None;
         // The Android emulator's Vulkan crashes the emulator on wgpu's
@@ -107,10 +121,7 @@ impl Renderer {
             .find(|f| caps.formats.contains(f))
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| anyhow!("surface has no formats"))?;
-        let present_mode = [wgpu::PresentMode::Mailbox, wgpu::PresentMode::Immediate]
-            .into_iter()
-            .find(|m| caps.present_modes.contains(m))
-            .unwrap_or(wgpu::PresentMode::Fifo);
+        let present_mode = presentation(&caps.present_modes, low_latency);
         let usage = if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
         } else {
@@ -142,6 +153,7 @@ impl Renderer {
             queue,
             surface,
             config,
+            present_modes: caps.present_modes,
             video,
             #[cfg(zero_copy)]
             interop,
@@ -149,6 +161,15 @@ impl Renderer {
             adapter_info,
             screenshot: None,
         })
+    }
+
+    pub fn set_low_latency(&mut self, enabled: bool) {
+        let mode = presentation(&self.present_modes, enabled);
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            self.surface.configure(&self.device, &self.config);
+            tracing::info!(?mode, "changed presentation mode");
+        }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -183,6 +204,14 @@ impl Renderer {
         result
     }
 
+    /// Hand the uploads queued so far to the GPU without drawing. wgpu
+    /// keeps each upload's staging copy until the next submit, so frames
+    /// uploaded while nothing can be drawn (a hidden window that was not
+    /// reported as occluded) piled up without bound: gigabytes an hour.
+    fn flush(&self) {
+        self.queue.submit(std::iter::empty());
+    }
+
     fn draw(
         &mut self,
         viewport: Option<Viewport>,
@@ -204,6 +233,7 @@ impl Renderer {
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
+                self.flush();
                 return Ok(());
             }
             other => {
@@ -213,6 +243,7 @@ impl Renderer {
                 } else {
                     tracing::debug!("skipping a frame: {other:?}");
                 }
+                self.flush();
                 return Ok(());
             }
         };
@@ -392,5 +423,20 @@ pub fn letterbox(window: (u32, u32), video: (u32, u32)) -> Viewport {
         y: ((wh - h) / 2.0).floor(),
         w,
         h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::presentation;
+    use wgpu::PresentMode::{Fifo, Immediate, Mailbox};
+
+    #[test]
+    fn immediate_when_available_and_requested() {
+        let modes = [Mailbox, Fifo, Immediate];
+        assert_eq!(presentation(&modes, false), Mailbox);
+        assert_eq!(presentation(&modes, true), Immediate);
+        assert_eq!(presentation(&[Mailbox, Fifo], true), Mailbox);
+        assert_eq!(presentation(&[Fifo], true), Fifo);
     }
 }

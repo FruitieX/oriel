@@ -102,9 +102,12 @@ pub(super) fn select_output(display: Option<u32>) -> Result<OutputEntry> {
 
 /// The output a virtual monitor shows up as.
 pub(super) fn virtual_output(monitor: &super::sudovda::VirtualMonitor) -> Result<OutputEntry> {
+    let name = monitor
+        .device_name()
+        .context("the virtual monitor is gone")?;
     outputs()?
         .into_iter()
-        .find(|o| o.desc.DeviceName == monitor.device_name)
+        .find(|o| o.desc.DeviceName == name)
         .context("the virtual monitor is not attached to the desktop")
 }
 
@@ -213,6 +216,18 @@ pub struct ModeGuard {
     next_try: std::cell::Cell<std::time::Instant>,
     /// Restore the display's own mode when dropped.
     restore: std::cell::Cell<bool>,
+}
+
+impl ModeGuard {
+    fn new(device: [u16; 32], mode: DEVMODEW) -> Self {
+        Self {
+            device,
+            mode,
+            retries: Default::default(),
+            next_try: std::cell::Cell::new(std::time::Instant::now()),
+            restore: std::cell::Cell::new(true),
+        }
+    }
 }
 
 // DEVMODEW holds no pointers.
@@ -336,6 +351,19 @@ pub fn set_display_mode(display: Option<u32>, width: u32, height: u32) -> Result
         .collect();
     let size =
         super::closest_mode(&sizes, (width, height)).context("the display lists no modes")?;
+    // Leave a display that has this size already alone: another refresh rate
+    // is not worth the interruption.
+    let mut current = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let known = unsafe {
+        EnumDisplaySettingsW(PCWSTR(device.as_ptr()), ENUM_CURRENT_SETTINGS, &mut current)
+    };
+    if known.as_bool() && (current.dmPelsWidth, current.dmPelsHeight) == size {
+        current.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+        return Ok(ModeGuard::new(device, current));
+    }
     let mut mode = modes
         .into_iter()
         .filter(|m| (m.dmPelsWidth, m.dmPelsHeight) == size)
@@ -362,13 +390,7 @@ pub fn set_display_mode(display: Option<u32>, width: u32, height: u32) -> Result
         hz = mode.dmDisplayFrequency,
         "changed the display mode"
     );
-    Ok(ModeGuard {
-        device,
-        mode,
-        retries: Default::default(),
-        next_try: std::cell::Cell::new(std::time::Instant::now()),
-        restore: std::cell::Cell::new(true),
-    })
+    Ok(ModeGuard::new(device, mode))
 }
 
 pub fn list_displays() -> Result<Vec<DisplayInfo>> {
