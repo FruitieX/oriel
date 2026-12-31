@@ -72,6 +72,8 @@ pub struct ClientConfig {
     /// Mute the host's own speakers while connected (Windows hosts).
     pub mute_host: bool,
     pub fullscreen: bool,
+    /// Keep the phone's screen sideways while connected (Android).
+    pub landscape: bool,
     pub show_stats: StatsView,
     /// Share this computer when oriel starts.
     pub share: bool,
@@ -117,6 +119,7 @@ pub struct ClientConfig {
 #[serde(default)]
 pub struct HostPrefs {
     pub fullscreen: Option<bool>,
+    pub landscape: Option<bool>,
     /// A codec choice key (see [`codec_choice`]).
     pub codec: Option<String>,
     pub bitrate_kbps: Option<u32>,
@@ -214,6 +217,7 @@ impl HostPrefs {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effective {
     pub fullscreen: bool,
+    pub landscape: bool,
     pub codec: String,
     pub bitrate_kbps: u32,
     pub auto_bitrate: bool,
@@ -540,6 +544,17 @@ impl Screen {
     }
 }
 
+impl Screen {
+    /// The same screen held sideways.
+    pub fn landscape(self) -> Self {
+        let (w, h) = self.size;
+        Self {
+            size: (w.max(h), w.min(h)),
+            ..self
+        }
+    }
+}
+
 impl From<winit::monitor::MonitorHandle> for Screen {
     fn from(m: winit::monitor::MonitorHandle) -> Self {
         Self::new(m.name(), m.size().into())
@@ -626,6 +641,7 @@ impl Default for ClientConfig {
             audio_kbps: 128,
             mute_host: false,
             fullscreen: false,
+            landscape: false,
             show_stats: StatsView::Off,
             share: false,
             autostart: false,
@@ -653,6 +669,7 @@ impl ClientConfig {
         let input_only = h.input_only.unwrap_or(false);
         Effective {
             fullscreen: h.fullscreen.unwrap_or(self.fullscreen),
+            landscape: h.landscape.unwrap_or(self.landscape),
             codec: h.codec.clone().unwrap_or_else(|| self.codec_key()),
             bitrate_kbps: h.bitrate_kbps.unwrap_or(self.bitrate_kbps),
             auto_bitrate: h.auto_bitrate.unwrap_or(self.auto_bitrate),

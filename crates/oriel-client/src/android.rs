@@ -185,6 +185,19 @@ pub(crate) fn set_immersive(on: bool) {
     });
 }
 
+/// Keep the screen sideways (either way up), or let it turn freely.
+pub(crate) fn set_landscape(on: bool) {
+    with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("setLandscape"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(on)],
+        )
+        .map(|_| ())
+    });
+}
+
 /// The device name the user sees in Settings → About phone.
 pub(crate) fn device_name() -> Option<String> {
     APP.get()?;

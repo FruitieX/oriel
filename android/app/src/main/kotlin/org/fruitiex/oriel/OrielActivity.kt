@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.hardware.input.InputManager
 import android.media.projection.MediaProjectionManager
@@ -344,6 +345,15 @@ class OrielActivity : NativeActivity() {
             } else {
                 0
             }
+        }
+    }
+
+    /** Sideways, either way up. Android 16+ ignores it on large screens. */
+    fun setLandscape(on: Boolean) = runOnUiThread {
+        requestedOrientation = if (on) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
 

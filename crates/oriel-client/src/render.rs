@@ -294,6 +294,16 @@ impl Renderer {
             });
             if let Some((vp, uv)) = shown {
                 pass.set_viewport(vp.x, vp.y, vp.w, vp.h, 0.0, 1.0);
+                // The painter's triangle reaches past the viewport, and some
+                // phones' GPUs draw that part too: the picture's last row,
+                // smeared below it down to the triangle's slanted edge.
+                let (x, y) = (vp.x.round() as u32, vp.y.round() as u32);
+                pass.set_scissor_rect(
+                    x,
+                    y,
+                    (vp.x + vp.w).round() as u32 - x,
+                    (vp.y + vp.h).round() as u32 - y,
+                );
                 self.video.draw(&mut pass, uv);
             }
         }

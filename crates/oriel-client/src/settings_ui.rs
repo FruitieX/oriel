@@ -672,6 +672,17 @@ fn fullscreen_row(ui: &mut Ui, rows: &mut Rows) {
         |c, v| c.fullscreen = v,
         |h| &mut h.fullscreen,
     );
+    if cfg!(target_os = "android") {
+        rows.toggle(
+            ui,
+            "Landscape",
+            "Keep the screen sideways",
+            "While connected, whichever way the phone is held. Tablets may ignore it",
+            |c| c.landscape,
+            |c, v| c.landscape = v,
+            |h| &mut h.landscape,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

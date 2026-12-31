@@ -245,4 +245,8 @@ for low-latency decoding); PyroWave is desktop-only.
   Android asks for permission; there is no echo cancellation, so use
   headphones.
 - Back opens or closes the menu; "Fill the screen" hides the system bars.
+- "Landscape" (quick menu, or Settings → Display) keeps the screen sideways
+  while connected, however you hold the phone, so a resolution that follows
+  "This screen" stays landscape too. Android 16 and newer ignore it on
+  tablets and unfolded phones.
 - The clipboard's text syncs both ways.

@@ -95,6 +95,10 @@ impl ViewerOptions {
     /// Windows host would otherwise add its extra display at the saved
     /// size, then remove it and add it again at this one.
     pub fn fit_screen(&mut self, screen: Option<&Screen>) {
+        // The start window may still be upright: the viewer turns it.
+        let landscape = self.config.effective(Some(&self.target)).landscape;
+        let turned = screen.filter(|_| landscape).cloned().map(Screen::landscape);
+        let screen = turned.as_ref().or(screen);
         let resolution = self
             .config
             .resolution(&self.target, screen.map(|s| s.id.as_str()));
@@ -2116,6 +2120,10 @@ impl Viewer {
             #[cfg(target_os = "android")]
             crate::android::set_immersive(new.fullscreen);
         }
+        #[cfg(target_os = "android")]
+        if old.landscape != new.landscape {
+            crate::android::set_landscape(new.landscape);
+        }
         if old.touch != new.touch {
             let scheme = crate::touch::Scheme::parse(&new.touch);
             let actions = self.gestures.set_scheme(scheme);
@@ -2280,6 +2288,10 @@ impl Viewer {
                 self.edit(|h| h.key_row_always = Some(on));
                 self.save();
             }
+            Action::Landscape(on) => {
+                self.edit(|h| h.landscape = Some(on));
+                self.save();
+            }
             Action::ShowMouseButtons(on) => {
                 self.edit(|h| h.touch_buttons = Some(on));
                 self.save();
@@ -2395,6 +2407,7 @@ enum Action {
     ShowKeyRow(bool),
     /// Touchpad scheme: mouse buttons on the screen.
     ShowMouseButtons(bool),
+    Landscape(bool),
     /// Latch a modifier (index into `STICKY`) for the next key.
     ToggleSticky(usize),
     ResetZoom,
@@ -2498,6 +2511,7 @@ struct OverlayState {
     key_row_always: bool,
     /// The mouse buttons on the screen, and which are held.
     touch_buttons: bool,
+    landscape: bool,
     held_buttons: [bool; 3],
     zoomed: bool,
     /// Place the menu this frame: where it was dragged, else centered.
@@ -2668,6 +2682,7 @@ impl From<&Viewer> for OverlayState {
             key_row: crate::keymap::key_row(&v.in_force.key_row),
             key_row_always: v.in_force.key_row_always,
             touch_buttons: v.in_force.touch_buttons,
+            landscape: v.in_force.landscape,
             held_buttons: SCREEN_BUTTONS
                 .map(|(_, button, _)| v.button_touches.values().any(|b| *b == button)),
             zoomed: v.view.zoomed(),
@@ -3215,6 +3230,10 @@ fn quick_menu(ui: &mut egui::Ui, s: &OverlayState, actions: &mut Vec<Action>) {
         actions.push(Action::Run(Command::Fullscreen));
         ui.close();
     }
+    if cfg!(target_os = "android") && item(ui, "Landscape", None, Mark::Check(s.landscape)) {
+        actions.push(Action::Landscape(!s.landscape));
+        ui.close();
+    }
     ui.menu_button("      Statistics", |ui| {
         ui.set_min_width(140.0);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -3328,7 +3347,10 @@ impl ApplicationHandler<UiEvent> for Viewer {
         }
         // Android: "full screen" hides the status and navigation bars.
         #[cfg(target_os = "android")]
-        crate::android::set_immersive(self.in_force.fullscreen);
+        {
+            crate::android::set_immersive(self.in_force.fullscreen);
+            crate::android::set_landscape(self.in_force.landscape);
+        }
         window.set_visible(true);
         let renderer = match renderer.map_or_else(
             || Renderer::new(window.clone(), self.in_force.low_latency),
@@ -3651,6 +3673,7 @@ impl ApplicationHandler<UiEvent> for Viewer {
         #[cfg(target_os = "android")]
         {
             crate::android::set_immersive(false);
+            crate::android::set_landscape(false);
             crate::android::capture_pointer(false);
             crate::android::set_pointer(crate::android::Pointer::System);
         }
@@ -3979,6 +4002,13 @@ mod tests {
         let mut o = ViewerOptions::from_config("pc", scaled, None);
         o.fit_screen(Some(&screen));
         assert_eq!(o.settings.resolution, Some((960, 600)));
+        // A phone that will be turned sideways is measured that way.
+        let mut turned = config.clone();
+        turned.host_mut("pc").landscape = Some(true);
+        let mut o = ViewerOptions::from_config("pc", turned, None);
+        let upright = Screen::new(Some("phone".into()), (1080, 2400));
+        o.fit_screen(Some(&upright));
+        assert_eq!(o.settings.resolution, Some((2400, 1080)));
         // Not knowing the screen leaves the saved size to the window.
         let mut o = ViewerOptions::from_config("pc", config.clone(), None);
         o.fit_screen(None);
