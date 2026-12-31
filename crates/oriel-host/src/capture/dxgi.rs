@@ -100,6 +100,27 @@ pub(super) fn select_output(display: Option<u32>) -> Result<OutputEntry> {
     }
 }
 
+/// Whether `display` is only the placeholder Windows keeps while no monitor is
+/// attached: it can be duplicated but never sends a picture. Unlike a
+/// monitor's, it has no modes.
+pub fn is_placeholder(display: Option<u32>) -> bool {
+    let Ok(output) = select_output(display) else {
+        return false;
+    };
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let listed = unsafe {
+        EnumDisplaySettingsW(
+            PCWSTR(output.desc.DeviceName.as_ptr()),
+            ENUM_DISPLAY_SETTINGS_MODE(0),
+            &mut mode,
+        )
+    };
+    !listed.as_bool()
+}
+
 /// The output a virtual monitor shows up as.
 pub(super) fn virtual_output(monitor: &super::sudovda::VirtualMonitor) -> Result<OutputEntry> {
     let name = monitor

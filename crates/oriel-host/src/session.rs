@@ -203,11 +203,15 @@ pub async fn run(
         })
         .await?;
     }
-    // Windows has switched the monitors off, or a Mac's lid is closed with
-    // no other display: go straight to a virtual display rather than
+    let no_monitor = !input_only && {
+        let (source, display) = (options.source, settings.display);
+        tokio::task::spawn_blocking(move || crate::capture::no_monitor(source, display)).await?
+    };
+    // Windows has switched the monitors off or has none, or a Mac's lid is
+    // closed with no other display: go straight to a virtual display rather than
     // waiting for a picture that does not come (see `Event::NoPicture`).
     #[cfg(windows)]
-    let displays_off = crate::win::displays_off();
+    let displays_off = no_monitor || crate::win::displays_off();
     #[cfg(target_os = "macos")]
     let displays_off = options.source == crate::capture::SourceKind::Auto
         && crate::mac::lid_closed()
@@ -227,16 +231,19 @@ pub async fn run(
         };
         tracing::info!(?mode, "the displays are off; using a virtual display");
         virtual_mode = Some(mode);
-        ctl.send(&HostMsg::Notice {
-            text: if cfg!(windows) {
-                "This computer's monitors are switched off, so it streams an extra display \
-                 instead"
-            } else {
-                "This Mac's lid is closed, so it streams an extra display instead"
-            }
-            .into(),
-        })
-        .await?;
+        // Without any monitor there is nothing it is shown instead of.
+        if !no_monitor {
+            ctl.send(&HostMsg::Notice {
+                text: if cfg!(windows) {
+                    "This computer's monitors are switched off, so it streams an extra display \
+                     instead"
+                } else {
+                    "This Mac's lid is closed, so it streams an extra display instead"
+                }
+                .into(),
+            })
+            .await?;
+        }
     }
     // The displays stay on while streaming: nothing local resets the idle
     // timer, and the input injector switches them on if they are off. A Mac
@@ -259,6 +266,7 @@ pub async fn run(
     let mut virtual_later = virtual_mode.is_some()
         && !auto_virtual
         && has_display
+        && !no_monitor
         && crate::capture::virtual_display_is_slow(options.source);
     let (ev_tx, mut ev_rx) = tmpsc::unbounded_channel();
     let ev_tx_audio = ev_tx.clone();

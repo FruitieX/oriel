@@ -139,6 +139,18 @@ pub fn virtual_display_available(source: SourceKind) -> bool {
     }
 }
 
+/// Whether no monitor is attached for `display` to be shown on, so that it
+/// would never send a picture (Windows).
+pub fn no_monitor(source: SourceKind, display: Option<u32>) -> bool {
+    #[cfg(windows)]
+    return source == SourceKind::Auto && dxgi::is_placeholder(display);
+    #[cfg(not(windows))]
+    {
+        let _ = (source, display);
+        false
+    }
+}
+
 /// Whether streaming a virtual monitor means waiting for it: Windows takes
 /// a while to attach a new one, during which an existing display can be
 /// shown.

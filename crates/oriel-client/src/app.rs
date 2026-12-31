@@ -3047,6 +3047,8 @@ fn menu_button(ctx: &egui::Context, s: &OverlayState, actions: &mut Vec<Action>)
 /// The menu button's quick actions; the full menu is one of them.
 fn quick_menu(ui: &mut egui::Ui, s: &OverlayState, actions: &mut Vec<Action>) {
     ui.set_min_width(220.0);
+    // As wide as the longest entry with its shortcut.
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     let item = |ui: &mut egui::Ui, label: &str, command: Option<Command>, mark: Mark| {
         // Room on the left for the check or radio mark (painted: the font
         // has no check glyph).
