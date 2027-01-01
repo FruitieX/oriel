@@ -19,7 +19,7 @@ oriel-clipboard = { path = "crates/oriel-clipboard" }
 oriel-sck = { path = "crates/oriel-sck" }
 oriel-xr = { path = "crates/oriel-xr" }
 
-anyhow = "=1.0.105"
+anyhow = "=1.0.106"
 thiserror = "=2.0.30"
 bytes = "=1.12.2"
 serde = { version = "=1.0.230", features = ["derive"] }
