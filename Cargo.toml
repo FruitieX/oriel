@@ -20,7 +20,7 @@ oriel-sck = { path = "crates/oriel-sck" }
 oriel-xr = { path = "crates/oriel-xr" }
 
 anyhow = "=1.0.106"
-thiserror = "=2.0.31"
+thiserror = "=2.0.32"
 bytes = "=1.12.2"
 serde = { version = "=1.0.230", features = ["derive"] }
 postcard = { version = "=1.2.0", features = ["use-std"] }
